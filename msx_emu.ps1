@@ -1,7 +1,8 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Emulador d'MSX1 (Z80A + TMS9918A + PSG AY-3-8910 + Konami SCC + Mappers + XInput) en PowerShell i .NET.
+    Emulador d'MSX1 (Z80A + TMS9918A + PSG AY-3-8910 + Konami SCC + Mappers + XInput + Depurador Z80)
+    en PowerShell i .NET.
     Codi generat amb assistència de Gemini.
 #>
 param(
@@ -13,7 +14,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # ============================================================================
-# 1. NUCLI COMPILAT .NET: Z80A + TMS9918A + PSG + KONAMI SCC + MAPPERS + XINPUT
+# 1. NUCLI COMPILAT .NET: Z80A + TMS9918A + PSG + KONAMI SCC + MAPPERS + DEBUG
 #    Compatible amb C# 5.0 (Windows PowerShell 5.1 i PowerShell 7)
 # ============================================================================
 $csCode = @'
@@ -21,7 +22,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public class XInputBridgeV2
+public class XInputBridgeV3
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct XINPUT_GAMEPAD
@@ -49,7 +50,7 @@ public class XInputBridgeV2
     [DllImport("xinput9_1_0.dll", EntryPoint = "XInputGetState")]
     private static extern uint XInputGetState91(uint dwUserIndex, out XINPUT_STATE pState);
 
-    private static int dllVersion = -1; // -1=sense provar, 0=cap, 14, 13, 91
+    private static int dllVersion = -1;
     private const short Deadzone = 7849;
 
     private static uint GetStateSafe(uint index, out XINPUT_STATE state)
@@ -71,7 +72,6 @@ public class XInputBridgeV2
         return XInputGetState91(index, out state);
     }
 
-    // Omple JoyState[0..1] (actiu a nivell baix per PSG Reg 14) i retorna el nombre de pads connectats
     public static int Poll(byte[] joyState)
     {
         int connected = 0;
@@ -81,14 +81,14 @@ public class XInputBridgeV2
             if (GetStateSafe(i, out st) == 0)
             {
                 connected++;
-                int mask = 0xFF; // Bits 0=UP, 1=DOWN, 2=LEFT, 3=RIGHT, 4=TrigA, 5=TrigB
+                int mask = 0xFF;
                 ushort btn = st.Gamepad.wButtons;
-                if ((btn & 0x0001) != 0 || st.Gamepad.sThumbLY >  Deadzone) mask &= ~0x01; // UP
-                if ((btn & 0x0002) != 0 || st.Gamepad.sThumbLY < -Deadzone) mask &= ~0x02; // DOWN
-                if ((btn & 0x0004) != 0 || st.Gamepad.sThumbLX < -Deadzone) mask &= ~0x04; // LEFT
-                if ((btn & 0x0008) != 0 || st.Gamepad.sThumbLX >  Deadzone) mask &= ~0x08; // RIGHT
-                if ((btn & 0x5000) != 0) mask &= ~0x10; // Botó A (0x1000) o X (0x4000) -> Trigger A
-                if ((btn & 0xA000) != 0) mask &= ~0x20; // Botó B (0x2000) o Y (0x8000) -> Trigger B
+                if ((btn & 0x0001) != 0 || st.Gamepad.sThumbLY >  Deadzone) mask &= ~0x01;
+                if ((btn & 0x0002) != 0 || st.Gamepad.sThumbLY < -Deadzone) mask &= ~0x02;
+                if ((btn & 0x0004) != 0 || st.Gamepad.sThumbLX < -Deadzone) mask &= ~0x04;
+                if ((btn & 0x0008) != 0 || st.Gamepad.sThumbLX >  Deadzone) mask &= ~0x08;
+                if ((btn & 0x5000) != 0) mask &= ~0x10;
+                if ((btn & 0xA000) != 0) mask &= ~0x20;
                 joyState[i] = (byte)mask;
             }
             else
@@ -100,7 +100,7 @@ public class XInputBridgeV2
     }
 }
 
-public class WaveOutPlayerV2 : IDisposable
+public class WaveOutPlayerV3 : IDisposable
 {
     private const uint WAVE_MAPPER = 0xFFFFFFFF;
     private const ushort WAVE_FORMAT_PCM = 1;
@@ -159,7 +159,7 @@ public class WaveOutPlayerV2 : IDisposable
     public bool IsOpen { get; private set; }
     public int LastError { get; private set; }
 
-    public WaveOutPlayerV2(int sampleRate)
+    public WaveOutPlayerV3(int sampleRate)
     {
         hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         WAVEFORMATEX fmt = new WAVEFORMATEX();
@@ -285,13 +285,13 @@ public class WaveOutPlayerV2 : IDisposable
     }
 }
 
-public class Msx1CoreV2
+public class Msx1CoreV3
 {
     public const int SampleRate = 44100;
     private const double CpuClockHz = 3579545.0;
     private const double CyclesPerSample = CpuClockHz / SampleRate;
 
-    // 4 eslots primaris x 8 blocs de 8 KB (Eslot 0=BIOS, 1=Cartutx, 2=Lliure, 3=64KB RAM)
+    // 4 eslots primaris x 8 blocs de 8 KB
     private byte[][][] Slots8;
     private byte[][] ActiveRead8;
     public int PortA8;
@@ -302,7 +302,7 @@ public class Msx1CoreV2
     private int CartBankCount = 0;
     public int[] MapperBanks = new int[4];
 
-    // Xip de so Konami SCC (K051649 - 5 canals wavetable)
+    // Xip de so Konami SCC (K051649)
     private bool SccActive = false;
     private byte[] SccWave = new byte[128];
     private int[] SccFreq = new int[5];
@@ -367,18 +367,31 @@ public class Msx1CoreV2
         0x21B03B, 0xC95BBA, 0xCCCCCC, 0xFFFFFF
     };
 
-    // Registres Z80A
+    // Registres Z80A (principals i alternatius exposats per al depurador)
     public int A, F, B, C, D, E, H, L;
-    private int A2, F2, B2, C2, D2, E2, H2, L2;
+    public int A2, F2, B2, C2, D2, E2, H2, L2;
     public int IX, IY, SP, PC, I, R;
     public bool IFF1, IFF2, Halted;
     private bool EiDelay;
     public long TotalCycles;
+    public int CurrentScanline;
+    public int ScanlineCycles;
     private int Cycles;
+
+    // Depurador Fase 1 (zero penalització quan DebugEnabled == false i TempBreakAddr < 0)
+    public bool DebugEnabled = false;
+    public bool[] Breakpoints = new bool[65536];
+    public int[] BreakpointBanks = new int[65536];
+    public int BreakpointCount = 0;
+    public int TempBreakAddr = -1;
+    public bool SkipFirstBreak = false;
+    public bool BreakpointHit = false;
+    public bool TempBreakHit = false;
+    public int LastBreakAddr = -1;
 
     private static readonly byte[] SZP = new byte[256];
 
-    static Msx1CoreV2()
+    static Msx1CoreV3()
     {
         for (int i = 0; i < 256; i++)
         {
@@ -391,7 +404,7 @@ public class Msx1CoreV2
         }
     }
 
-    public Msx1CoreV2()
+    public Msx1CoreV3()
     {
         Slots8 = new byte[4][][];
         for (int s = 0; s < 4; s++)
@@ -411,6 +424,7 @@ public class Msx1CoreV2
         VdpRegs = new byte[8];
         FrameBuffer = new int[256 * 192];
         SpriteMask = new bool[256];
+        for (int i = 0; i < 65536; i++) BreakpointBanks[i] = -1;
         Reset();
     }
 
@@ -430,18 +444,18 @@ public class Msx1CoreV2
         {
             MapperBanks[0] = MapperBanks[1] = MapperBanks[2] = MapperBanks[3] = 0;
         }
-        else if (CartMapper == 1 || CartMapper == 2) // Konami / Konami SCC
+        else if (CartMapper == 1 || CartMapper == 2)
         {
             MapperBanks[0] = 0;
             MapperBanks[1] = 1 % CartBankCount;
             MapperBanks[2] = 2 % CartBankCount;
             MapperBanks[3] = 3 % CartBankCount;
         }
-        else if (CartMapper == 3) // ASCII8
+        else if (CartMapper == 3)
         {
             MapperBanks[0] = MapperBanks[1] = MapperBanks[2] = MapperBanks[3] = 0;
         }
-        else if (CartMapper == 4) // ASCII16
+        else if (CartMapper == 4)
         {
             MapperBanks[0] = 0;
             MapperBanks[1] = 1 % CartBankCount;
@@ -481,6 +495,142 @@ public class Msx1CoreV2
         PC = 0x0000; SP = 0xF380;
         IFF1 = IFF2 = Halted = EiDelay = false;
         Cycles = 0; TotalCycles = 0;
+        CurrentScanline = 0; ScanlineCycles = 0;
+
+        // Conserva els breakpoints definits per l'usuari després d'un Reset
+        TempBreakAddr = -1;
+        SkipFirstBreak = false;
+        BreakpointHit = false;
+        TempBreakHit = false;
+        LastBreakAddr = -1;
+    }
+
+    // ==================== API DE DEPURACIÓ (FASE 1) ====================
+    public int PeekMem(int addr)
+    {
+        addr &= 0xFFFF;
+        if (SccActive && addr >= 0x9800 && addr <= 0x9FFF && ((PortA8 >> 4) & 3) == 1)
+            return ReadScc(addr);
+        return ActiveRead8[addr >> 13][addr & 0x1FFF];
+    }
+
+    public int GetBankForAddr(int addr)
+    {
+        addr &= 0xFFFF;
+        int page = addr >> 14;
+        int slot = (PortA8 >> (page * 2)) & 3;
+        if (slot == 1 && CartMapper != 0 && (page == 1 || page == 2))
+        {
+            return MapperBanks[(addr - 0x4000) >> 13];
+        }
+        return -1;
+    }
+
+    public void SetBreakpoint(int addr, int bank)
+    {
+        addr &= 0xFFFF;
+        if (!Breakpoints[addr]) BreakpointCount++;
+        Breakpoints[addr] = true;
+        BreakpointBanks[addr] = bank;
+        DebugEnabled = (BreakpointCount > 0);
+    }
+
+    public void ClearBreakpoint(int addr)
+    {
+        addr &= 0xFFFF;
+        if (Breakpoints[addr]) BreakpointCount--;
+        Breakpoints[addr] = false;
+        BreakpointBanks[addr] = -1;
+        DebugEnabled = (BreakpointCount > 0);
+    }
+
+    public void ClearAllBreakpoints()
+    {
+        for (int i = 0; i < 65536; i++)
+        {
+            Breakpoints[i] = false;
+            BreakpointBanks[i] = -1;
+        }
+        BreakpointCount = 0;
+        TempBreakAddr = -1;
+        DebugEnabled = false;
+    }
+
+    public int[] GetBreakpointAddresses()
+    {
+        int[] list = new int[BreakpointCount];
+        int idx = 0;
+        for (int i = 0; i < 65536 && idx < BreakpointCount; i++)
+        {
+            if (Breakpoints[i]) list[idx++] = i;
+        }
+        return list;
+    }
+
+    private bool CheckBreakpointHit(int pc)
+    {
+        if (TempBreakAddr == pc) return true;
+        if (!Breakpoints[pc]) return false;
+        int reqBank = BreakpointBanks[pc];
+        if (reqBank < 0) return true;
+        return GetBankForAddr(pc) == reqBank;
+    }
+
+    public int GetStepOverTarget(int addr)
+    {
+        int op = PeekMem(addr);
+        // CALL nn (0xCD) o CALL cc, nn
+        if (op == 0xCD || (op & 0xC7) == 0xC4) return (addr + 3) & 0xFFFF;
+        // RST 00h..38h
+        if ((op & 0xC7) == 0xC7) return (addr + 1) & 0xFFFF;
+        // DJNZ e
+        if (op == 0x10) return (addr + 2) & 0xFFFF;
+        // Blocs repetitius ED (LDIR, CPIR, INIR, OTIR, LDDR, CPDR, INDR, OTDR)
+        if (op == 0xED)
+        {
+            int op2 = PeekMem((addr + 1) & 0xFFFF);
+            if (op2 == 0xB0 || op2 == 0xB1 || op2 == 0xB2 || op2 == 0xB3 ||
+                op2 == 0xB8 || op2 == 0xB9 || op2 == 0xBA || op2 == 0xBB)
+                return (addr + 2) & 0xFFFF;
+        }
+        return -1;
+    }
+
+    public int StepInstruction()
+    {
+        long before = TotalCycles;
+        AudioSamples = 0;
+        BreakpointHit = false;
+        TempBreakHit = false;
+        TempBreakAddr = -1;
+        SkipFirstBreak = false;
+        AdvanceOneStep();
+        return (int)(TotalCycles - before);
+    }
+
+    public bool StepFrame()
+    {
+        AudioSamples = 0;
+        BreakpointHit = false;
+        TempBreakHit = false;
+        int lines = 0;
+        while (lines < 262)
+        {
+            if (DebugEnabled || TempBreakAddr >= 0)
+            {
+                if (SkipFirstBreak) { SkipFirstBreak = false; }
+                else if (CheckBreakpointHit(PC))
+                {
+                    BreakpointHit = true;
+                    TempBreakHit = (TempBreakAddr == PC && !Breakpoints[PC]);
+                    LastBreakAddr = PC;
+                    if (TempBreakAddr == PC) TempBreakAddr = -1;
+                    return true;
+                }
+            }
+            if (AdvanceOneStep()) lines++;
+        }
+        return false;
     }
 
     public void LoadBios(byte[] data)
@@ -517,7 +667,7 @@ public class Msx1CoreV2
         ClearCartridge();
         if (data == null || data.Length == 0) { Reset(); return; }
 
-        if (mapperType == 0) // Plain ROM (8 KB, 16 KB, 32 KB, 48 KB o 64 KB)
+        if (mapperType == 0)
         {
             bool ab0 = data.Length >= 4 && data[0] == 0x41 && data[1] == 0x42;
             bool ab4000 = data.Length >= 0x4004 && data[0x4000] == 0x41 && data[0x4001] == 0x42;
@@ -553,7 +703,7 @@ public class Msx1CoreV2
                 }
             }
         }
-        else // MegaROM amb Mapper (1=Konami, 2=KonamiSCC, 3=ASCII8, 4=ASCII16)
+        else
         {
             CartMapper = mapperType;
             CartBankCount = (data.Length + 8191) / 8192;
@@ -607,24 +757,15 @@ public class Msx1CoreV2
     private void WriteScc(int addr, int val)
     {
         int off = addr & 0xFF;
-        if (off < 0x80)
-        {
-            SccWave[off] = (byte)val;
-        }
+        if (off < 0x80) SccWave[off] = (byte)val;
         else if (off < 0x8A)
         {
             int ch = (off - 0x80) >> 1;
             if ((off & 1) == 0) SccFreq[ch] = (SccFreq[ch] & 0x0F00) | val;
             else                SccFreq[ch] = (SccFreq[ch] & 0x00FF) | ((val & 0x0F) << 8);
         }
-        else if (off < 0x8F)
-        {
-            SccVol[off - 0x8A] = val & 0x0F;
-        }
-        else if (off == 0x8F)
-        {
-            SccEnable = val & 0x1F;
-        }
+        else if (off < 0x8F) SccVol[off - 0x8A] = val & 0x0F;
+        else if (off == 0x8F) SccEnable = val & 0x1F;
     }
 
     private void WriteCartMapper(int addr, int val)
@@ -634,13 +775,12 @@ public class Msx1CoreV2
 
         switch (CartMapper)
         {
-            case 1: // Konami (sense SCC): 0x6000, 0x8000, 0xA000 (banc 0 fix)
+            case 1:
                 if (addr >= 0x6000 && addr <= 0x7FFF) { MapperBanks[1] = val % CartBankCount; changed = true; }
                 else if (addr >= 0x8000 && addr <= 0x9FFF) { MapperBanks[2] = val % CartBankCount; changed = true; }
                 else if (addr >= 0xA000 && addr <= 0xBFFF) { MapperBanks[3] = val % CartBankCount; changed = true; }
                 break;
-
-            case 2: // Konami SCC: 0x5000, 0x7000, 0x9000, 0xB000 + registres SCC a 0x9800..0x9FFF
+            case 2:
                 if (addr >= 0x5000 && addr <= 0x57FF) { MapperBanks[0] = val % CartBankCount; changed = true; }
                 else if (addr >= 0x7000 && addr <= 0x77FF) { MapperBanks[1] = val % CartBankCount; changed = true; }
                 else if (addr >= 0x9000 && addr <= 0x97FF)
@@ -649,38 +789,28 @@ public class Msx1CoreV2
                     SccActive = ((val & 0x3F) == 0x3F);
                     changed = true;
                 }
-                else if (addr >= 0x9800 && addr <= 0x9FFF && SccActive)
-                {
-                    WriteScc(addr, val);
-                }
+                else if (addr >= 0x9800 && addr <= 0x9FFF && SccActive) WriteScc(addr, val);
                 else if (addr >= 0xB000 && addr <= 0xB7FF) { MapperBanks[3] = val % CartBankCount; changed = true; }
                 break;
-
-            case 3: // ASCII8: 0x6000, 0x6800, 0x7000, 0x7800
+            case 3:
                 if (addr >= 0x6000 && addr <= 0x67FF) { MapperBanks[0] = val % CartBankCount; changed = true; }
                 else if (addr >= 0x6800 && addr <= 0x6FFF) { MapperBanks[1] = val % CartBankCount; changed = true; }
                 else if (addr >= 0x7000 && addr <= 0x77FF) { MapperBanks[2] = val % CartBankCount; changed = true; }
                 else if (addr >= 0x7800 && addr <= 0x7FFF) { MapperBanks[3] = val % CartBankCount; changed = true; }
                 break;
-
-            case 4: // ASCII16: 0x6000 (16KB a 0x4000) i 0x7000 (16KB a 0x8000)
+            case 4:
                 if (addr >= 0x6000 && addr <= 0x67FF)
                 {
                     int b = (val * 2) % CartBankCount;
-                    MapperBanks[0] = b;
-                    MapperBanks[1] = (b + 1) % CartBankCount;
-                    changed = true;
+                    MapperBanks[0] = b; MapperBanks[1] = (b + 1) % CartBankCount; changed = true;
                 }
                 else if (addr >= 0x7000 && addr <= 0x77FF)
                 {
                     int b = (val * 2) % CartBankCount;
-                    MapperBanks[2] = b;
-                    MapperBanks[3] = (b + 1) % CartBankCount;
-                    changed = true;
+                    MapperBanks[2] = b; MapperBanks[3] = (b + 1) % CartBankCount; changed = true;
                 }
                 break;
         }
-
         if (changed) UpdateActiveMap();
     }
 
@@ -697,14 +827,8 @@ public class Msx1CoreV2
         addr &= 0xFFFF;
         int page = addr >> 14;
         int slot = (PortA8 >> (page * 2)) & 3;
-        if (slot == 3)
-        {
-            Slots8[3][addr >> 13][addr & 0x1FFF] = (byte)(val & 0xFF);
-        }
-        else if (slot == 1 && CartMapper != 0)
-        {
-            WriteCartMapper(addr, val & 0xFF);
-        }
+        if (slot == 3) Slots8[3][addr >> 13][addr & 0x1FFF] = (byte)(val & 0xFF);
+        else if (slot == 1 && CartMapper != 0) WriteCartMapper(addr, val & 0xFF);
     }
 
     private int Fetch8()
@@ -817,10 +941,8 @@ public class Msx1CoreV2
             }
         }
 
-        // Clic de teclat MSX1 (PPI 8255 port 0xAA bit 7)
         if ((PortAA & 0x80) != 0) mix += 3200;
 
-        // Mescla dels 5 canals wavetable Konami SCC
         if (CartMapper == 2 && SccEnable != 0)
         {
             int sccMix = 0;
@@ -1555,61 +1677,107 @@ public class Msx1CoreV2
             case 0xDD: ExecIndex(false); break;
             case 0xED: ExecED(); break;
             case 0xFD: ExecIndex(true); break;
+            default: Cycles += 4; break;
         }
     }
 
-    public void RunFrame()
+    private bool AdvanceOneStep()
+    {
+        bool allowIrq = !EiDelay;
+        EiDelay = false;
+        int delta;
+
+        if (allowIrq && IFF1 && (VdpStatus & 0x80) != 0 && (VdpRegs[1] & 0x20) != 0)
+        {
+            if (Halted) { Halted = false; PC = (PC + 1) & 0xFFFF; }
+            IFF1 = IFF2 = false;
+            Push16(PC);
+            PC = 0x0038;
+            delta = 13;
+        }
+        else
+        {
+            Cycles = 0;
+            ExecOp(Fetch8());
+            delta = (Cycles > 0) ? Cycles : 4;
+        }
+
+        StepAudio(delta);
+        TotalCycles += delta;
+        ScanlineCycles += delta;
+
+        if (ScanlineCycles >= 228)
+        {
+            ScanlineCycles -= 228;
+            if (CurrentScanline < 192) RenderScanline(CurrentScanline);
+            else if (CurrentScanline == 192) VdpStatus |= 0x80;
+            CurrentScanline++;
+            if (CurrentScanline >= 262) CurrentScanline = 0;
+            return true;
+        }
+        return false;
+    }
+
+    public bool RunFrame()
     {
         AudioSamples = 0;
+        BreakpointHit = false;
+        TempBreakHit = false;
 
-        for (int scanline = 0; scanline < 262; scanline++)
+        // Camí ràpid (zero penalització quan no hi ha breakpoints ni Step Over)
+        if (!DebugEnabled && TempBreakAddr < 0)
         {
-            int target = Cycles + 228;
-            while (Cycles < target)
+            int lines = 0;
+            while (lines < 262)
             {
-                bool allowIrq = !EiDelay;
-                EiDelay = false;
-                if (allowIrq && IFF1 && (VdpStatus & 0x80) != 0 && (VdpRegs[1] & 0x20) != 0)
-                {
-                    if (Halted) { Halted = false; PC = (PC + 1) & 0xFFFF; }
-                    IFF1 = IFF2 = false;
-                    Push16(PC);
-                    PC = 0x0038;
-                    Cycles += 13;
-                    StepAudio(13);
-                    continue;
-                }
-                int prev = Cycles;
-                ExecOp(Fetch8());
-                StepAudio(Cycles - prev);
+                if (AdvanceOneStep()) lines++;
             }
-
-            if (scanline < 192) RenderScanline(scanline);
-            else if (scanline == 192) VdpStatus |= 0x80;
+            return false;
         }
-        TotalCycles += Cycles;
-        Cycles = 0;
+
+        // Camí de depuració amb comprovació O(1) de breakpoints
+        int dbgLines = 0;
+        while (dbgLines < 262)
+        {
+            if (SkipFirstBreak)
+            {
+                SkipFirstBreak = false;
+            }
+            else if (CheckBreakpointHit(PC))
+            {
+                BreakpointHit = true;
+                TempBreakHit = (TempBreakAddr == PC && !Breakpoints[PC]);
+                LastBreakAddr = PC;
+                if (TempBreakAddr == PC) TempBreakAddr = -1;
+                return true;
+            }
+            if (AdvanceOneStep()) dbgLines++;
+        }
+        return false;
     }
 }
 '@
 
-if (-not ("Msx1CoreV2" -as [type])) {
+if (-not ("Msx1CoreV3" -as [type])) {
     Add-Type -TypeDefinition $csCode -Language CSharp
 }
 
 # ============================================================================
-# 2. GESTIÓ DE BIOS, DETECCIÓ DE MAPPERS, ÀUDIO I TECLAT EN POWERSHELL
+# 2. GESTIÓ DE BIOS, DETECCIÓ DE MAPPERS, ÀUDIO I ESTAT EN POWERSHELL
 # ============================================================================
-$script:Emu          = New-Object Msx1CoreV2
-$script:Audio        = New-Object WaveOutPlayerV2([Msx1CoreV2]::SampleRate)
-$script:Paused       = $false
-$script:BiosLoaded   = "Cap"
-$script:RomLoaded    = "Cap"
-$script:RomBytes     = $null
-$script:ForcedMapper = -1   # -1 = Auto, 0=Plain, 1=Konami, 2=KonamiSCC, 3=ASCII8, 4=ASCII16
-$script:ActiveMapper = 0
-$script:MapperNames  = @{ 0 = "Plain"; 1 = "Konami"; 2 = "Konami SCC"; 3 = "ASCII8"; 4 = "ASCII16" }
-$scriptDir           = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$script:Emu             = New-Object Msx1CoreV3
+$script:Audio           = New-Object WaveOutPlayerV3([Msx1CoreV3]::SampleRate)
+$script:Paused          = $false
+$script:BiosLoaded      = "Cap"
+$script:RomLoaded       = "Cap"
+$script:RomBytes        = $null
+$script:ForcedMapper    = -1
+$script:ActiveMapper    = 0
+$script:MapperNames     = @{ 0 = "Plain"; 1 = "Konami"; 2 = "Konami SCC"; 3 = "ASCII8"; 4 = "ASCII16" }
+$script:LastPauseCycles = 0L
+$script:LastCycleDelta  = 0L
+$script:DebugStatusText = "EXECUCIÓ"
+$scriptDir              = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 
 if (-not $script:Audio.IsOpen) {
     Write-Warning ("No s'ha pogut obrir winmm.dll (codi {0}). Continuant sense so." -f $script:Audio.LastError)
@@ -1622,7 +1790,6 @@ function Test-Msx1BiosFile([string]$Path) {
     return ($bytes[0x0041] -eq 0xC3 -and $bytes[0x0044] -eq 0xC3 -and $bytes[0x0047] -eq 0xC3)
 }
 
-# Heurística de detecció de mapper MSX1 escrita en PowerShell pur
 function Detect-MsxMapper([byte[]]$Bytes) {
     if ($null -eq $Bytes -or $Bytes.Length -le 32768) { return 0 }
 
@@ -1632,7 +1799,7 @@ function Detect-MsxMapper([byte[]]$Bytes) {
     $limit = $Bytes.Length - 3
 
     while ($pos -lt $limit) {
-        $idx = [Array]::IndexOf($Bytes, [byte]0x32, $pos) # LD (nnnn), A
+        $idx = [Array]::IndexOf($Bytes, [byte]0x32, $pos)
         if ($idx -lt 0 -or $idx -gt $limit) { break }
         $addr = [int]$Bytes[$idx + 1] -bor ([int]$Bytes[$idx + 2] -shl 8)
         switch ($addr) {
@@ -1651,7 +1818,7 @@ function Detect-MsxMapper([byte[]]$Bytes) {
     }
 
     if ($hitsAscii8 -eq 0 -and $hitsScc -eq 0 -and $hitsKonami -eq 0 -and ($hits6000 + $hits7000) -gt 0) {
-        return 4 # ASCII16
+        return 4
     }
 
     $scores = @{
@@ -1661,13 +1828,9 @@ function Detect-MsxMapper([byte[]]$Bytes) {
         4 = ($hitsAscii16 * 4) + $hits6000 + $hits7000
     }
 
-    $bestType = 0
-    $bestScore = 0
+    $bestType = 0; $bestScore = 0
     foreach ($k in @(2, 1, 3, 4)) {
-        if ($scores[$k] -gt $bestScore) {
-            $bestScore = $scores[$k]
-            $bestType = $k
-        }
+        if ($scores[$k] -gt $bestScore) { $bestScore = $scores[$k]; $bestType = $k }
     }
     return $bestType
 }
@@ -1681,6 +1844,7 @@ function Load-BiosFromFile([string]$Path) {
     $script:Audio.ResetQueue()
     $script:Emu.LoadBios($bytes)
     $script:BiosLoaded = Split-Path $Path -Leaf
+    $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L
 
     $logoPath = Join-Path (Split-Path $Path -Parent) "cbios_logo_msx1.rom"
     if (Test-Path -LiteralPath $logoPath -PathType Leaf) {
@@ -1699,6 +1863,7 @@ function Apply-LoadedCartridge {
 
     $script:Audio.ResetQueue()
     $script:Emu.LoadCartridge($script:RomBytes, $mapper)
+    $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L
 }
 
 function Load-CartridgeFromFile([string]$Path) {
@@ -1732,7 +1897,217 @@ if ($BiosPath -and (Test-Path -LiteralPath $BiosPath)) {
 }
 if ($resolvedRom) { Load-CartridgeFromFile $resolvedRom }
 
-# Mapa de teclat MSX1 (PPI 8255)
+# ============================================================================
+# 3. DESENSAMBLADOR Z80 EN POWERSHELL PUR (FASE 1)
+# ============================================================================
+$script:Z80Regs8     = @("B","C","D","E","H","L","(HL)","A")
+$script:Z80AluNames  = @("ADD A,","ADC A,","SUB","SBC A,","AND","XOR","OR","CP")
+$script:Z80CondNames = @("NZ","Z","NC","C","PO","PE","P","M")
+$script:Z80RotNames  = @("RLC","RRC","RL","RR","SLA","SRA","SLL","SRL")
+
+function Format-SignedDisp([int]$ByteVal) {
+    if ($ByteVal -ge 128) { return ("-{0:X2}h" -f (256 - $ByteVal)) }
+    return ("+{0:X2}h" -f $ByteVal)
+}
+
+function Disassemble-Z80At([int]$Addr) {
+    $a0  = $Addr -band 0xFFFF
+    $op  = $script:Emu.PeekMem($a0)
+    $b1  = $script:Emu.PeekMem(($a0 + 1) -band 0xFFFF)
+    $b2  = $script:Emu.PeekMem(($a0 + 2) -band 0xFFFF)
+    $b3  = $script:Emu.PeekMem(($a0 + 3) -band 0xFFFF)
+    $nn  = $b1 -bor ($b2 -shl 8)
+    $len = 1
+    $txt = ""
+
+    if ($op -ge 0x40 -and $op -le 0x7F) {
+        if ($op -eq 0x76) { $txt = "HALT" }
+        else { $txt = "LD {0}, {1}" -f $script:Z80Regs8[($op -shr 3) -band 7], $script:Z80Regs8[$op -band 7] }
+    }
+    elseif ($op -ge 0x80 -and $op -le 0xBF) {
+        $txt = "{0} {1}" -f $script:Z80AluNames[($op -shr 3) -band 7], $script:Z80Regs8[$op -band 7]
+    }
+    elseif ($op -eq 0xCB) {
+        $len = 2
+        $x = ($b1 -shr 6) -band 3; $y = ($b1 -shr 3) -band 7; $r = $script:Z80Regs8[$b1 -band 7]
+        if ($x -eq 0) { $txt = "{0} {1}" -f $script:Z80RotNames[$y], $r }
+        elseif ($x -eq 1) { $txt = "BIT {0}, {1}" -f $y, $r }
+        elseif ($x -eq 2) { $txt = "RES {0}, {1}" -f $y, $r }
+        else { $txt = "SET {0}, {1}" -f $y, $r }
+    }
+    elseif ($op -eq 0xDD -or $op -eq 0xFD) {
+        $ix  = if ($op -eq 0xDD) { "IX" } else { "IY" }
+        $ixh = if ($op -eq 0xDD) { "IXH" } else { "IYH" }
+        $ixl = if ($op -eq 0xDD) { "IXL" } else { "IYL" }
+        $nn2 = $b2 -bor ($b3 -shl 8)
+        if ($b1 -eq 0xCB) {
+            $len = 4; $disp = Format-SignedDisp $b2
+            $x = ($b3 -shr 6) -band 3; $y = ($b3 -shr 3) -band 7; $rIdx = $b3 -band 7
+            $opStr = if ($x -eq 0) { $script:Z80RotNames[$y] } elseif ($x -eq 1) { "BIT $y," } elseif ($x -eq 2) { "RES $y," } else { "SET $y," }
+            $txt = "{0} ({1}{2})" -f $opStr, $ix, $disp
+            if ($x -ne 1 -and $rIdx -ne 6) { $txt += (", " + $script:Z80Regs8[$rIdx]) }
+        }
+        else {
+            switch ($b1) {
+                0x09 { $len = 2; $txt = "ADD $ix, BC" }
+                0x19 { $len = 2; $txt = "ADD $ix, DE" }
+                0x29 { $len = 2; $txt = "ADD $ix, $ix" }
+                0x39 { $len = 2; $txt = "ADD $ix, SP" }
+                0x21 { $len = 4; $txt = "LD $ix, {0:X4}h" -f $nn2 }
+                0x22 { $len = 4; $txt = "LD ({0:X4}h), $ix" -f $nn2 }
+                0x2A { $len = 4; $txt = "LD $ix, ({0:X4}h)" -f $nn2 }
+                0x23 { $len = 2; $txt = "INC $ix" }
+                0x2B { $len = 2; $txt = "DEC $ix" }
+                0x24 { $len = 2; $txt = "INC $ixh" }
+                0x25 { $len = 2; $txt = "DEC $ixh" }
+                0x26 { $len = 3; $txt = "LD $ixh, {0:X2}h" -f $b2 }
+                0x2C { $len = 2; $txt = "INC $ixl" }
+                0x2D { $len = 2; $txt = "DEC $ixl" }
+                0x2E { $len = 3; $txt = "LD $ixl, {0:X2}h" -f $b2 }
+                0x34 { $len = 3; $txt = "INC ($ix{0})" -f (Format-SignedDisp $b2) }
+                0x35 { $len = 3; $txt = "DEC ($ix{0})" -f (Format-SignedDisp $b2) }
+                0x36 { $len = 4; $txt = "LD ($ix{0}), {1:X2}h" -f (Format-SignedDisp $b2), $b3 }
+                0xE1 { $len = 2; $txt = "POP $ix" }
+                0xE3 { $len = 2; $txt = "EX (SP), $ix" }
+                0xE5 { $len = 2; $txt = "PUSH $ix" }
+                0xE9 { $len = 2; $txt = "JP ($ix)" }
+                0xF9 { $len = 2; $txt = "LD SP, $ix" }
+                default {
+                    if (($b1 -band 0xC0) -eq 0x40 -and $b1 -ne 0x76) {
+                        $dst = ($b1 -shr 3) -band 7; $src = $b1 -band 7
+                        if ($dst -eq 6) { $len = 3; $txt = "LD ($ix{0}), {1}" -f (Format-SignedDisp $b2), $script:Z80Regs8[$src] }
+                        elseif ($src -eq 6) { $len = 3; $txt = "LD {0}, ($ix{1})" -f $script:Z80Regs8[$dst], (Format-SignedDisp $b2) }
+                        else {
+                            $len = 2
+                            $dName = if ($dst -eq 4) { $ixh } elseif ($dst -eq 5) { $ixl } else { $script:Z80Regs8[$dst] }
+                            $sName = if ($src -eq 4) { $ixh } elseif ($src -eq 5) { $ixl } else { $script:Z80Regs8[$src] }
+                            $txt = "LD $dName, $sName"
+                        }
+                    } elseif (($b1 -band 0xC0) -eq 0x80) {
+                        $alu = $script:Z80AluNames[($b1 -shr 3) -band 7]; $src = $b1 -band 7
+                        if ($src -eq 6) { $len = 3; $txt = "$alu ($ix{0})" -f (Format-SignedDisp $b2) }
+                        else {
+                            $len = 2
+                            $sName = if ($src -eq 4) { $ixh } elseif ($src -eq 5) { $ixl } else { $script:Z80Regs8[$src] }
+                            $txt = "$alu $sName"
+                        }
+                    } else {
+                        $len = 1; $txt = "DB {0:X2}h ; prefix" -f $op
+                    }
+                }
+            }
+        }
+    }
+    elseif ($op -eq 0xED) {
+        $len = 2
+        $nn2 = $b2 -bor ($b3 -shl 8)
+        $ssNames = @("BC","DE","HL","SP")
+        if (($b1 -band 0xC7) -eq 0x40) {
+            $r = ($b1 -shr 3) -band 7
+            $txt = if ($r -eq 6) { "IN (C)" } else { "IN {0}, (C)" -f $script:Z80Regs8[$r] }
+        } elseif (($b1 -band 0xC7) -eq 0x41) {
+            $r = ($b1 -shr 3) -band 7
+            $txt = if ($r -eq 6) { "OUT (C), 0" } else { "OUT (C), {0}" -f $script:Z80Regs8[$r] }
+        } elseif (($b1 -band 0xC7) -eq 0x42) {
+            $ss = $ssNames[($b1 -shr 4) -band 3]
+            $txt = if (($b1 -band 8) -eq 0) { "SBC HL, $ss" } else { "ADC HL, $ss" }
+        } else {
+            switch ($b1) {
+                0x43 { $len = 4; $txt = "LD ({0:X4}h), BC" -f $nn2 }
+                0x53 { $len = 4; $txt = "LD ({0:X4}h), DE" -f $nn2 }
+                0x63 { $len = 4; $txt = "LD ({0:X4}h), HL" -f $nn2 }
+                0x73 { $len = 4; $txt = "LD ({0:X4}h), SP" -f $nn2 }
+                0x4B { $len = 4; $txt = "LD BC, ({0:X4}h)" -f $nn2 }
+                0x5B { $len = 4; $txt = "LD DE, ({0:X4}h)" -f $nn2 }
+                0x6B { $len = 4; $txt = "LD HL, ({0:X4}h)" -f $nn2 }
+                0x7B { $len = 4; $txt = "LD SP, ({0:X4}h)" -f $nn2 }
+                0x44 { $txt = "NEG" }
+                0x45 { $txt = "RETN" }
+                0x4D { $txt = "RETI" }
+                0x46 { $txt = "IM 0" }
+                0x56 { $txt = "IM 1" }
+                0x5E { $txt = "IM 2" }
+                0x47 { $txt = "LD I, A" }
+                0x4F { $txt = "LD R, A" }
+                0x57 { $txt = "LD A, I" }
+                0x5F { $txt = "LD A, R" }
+                0x67 { $txt = "RRD" }
+                0x6F { $txt = "RLD" }
+                0xA0 { $txt = "LDI" };  0xB0 { $txt = "LDIR" }
+                0xA8 { $txt = "LDD" };  0xB8 { $txt = "LDDR" }
+                0xA1 { $txt = "CPI" };  0xB1 { $txt = "CPIR" }
+                0xA9 { $txt = "CPD" };  0xB9 { $txt = "CPDR" }
+                0xA2 { $txt = "INI" };  0xB2 { $txt = "INIR" }
+                0xAA { $txt = "IND" };  0xBA { $txt = "INDR" }
+                0xA3 { $txt = "OUTI" }; 0xB3 { $txt = "OTIR" }
+                0xAB { $txt = "OUTD" }; 0xBB { $txt = "OTDR" }
+                default { $txt = "ED {0:X2}h" -f $b1 }
+            }
+        }
+    }
+    else {
+        switch ($op) {
+            0x00 { $txt = "NOP" }
+            0x01 { $len = 3; $txt = "LD BC, {0:X4}h" -f $nn }
+            0x11 { $len = 3; $txt = "LD DE, {0:X4}h" -f $nn }
+            0x21 { $len = 3; $txt = "LD HL, {0:X4}h" -f $nn }
+            0x31 { $len = 3; $txt = "LD SP, {0:X4}h" -f $nn }
+            0x02 { $txt = "LD (BC), A" }; 0x12 { $txt = "LD (DE), A" }
+            0x0A { $txt = "LD A, (BC)" }; 0x1A { $txt = "LD A, (DE)" }
+            0x22 { $len = 3; $txt = "LD ({0:X4}h), HL" -f $nn }
+            0x2A { $len = 3; $txt = "LD HL, ({0:X4}h)" -f $nn }
+            0x32 { $len = 3; $txt = "LD ({0:X4}h), A" -f $nn }
+            0x3A { $len = 3; $txt = "LD A, ({0:X4}h)" -f $nn }
+            0x03 { $txt = "INC BC" }; 0x13 { $txt = "INC DE" }; 0x23 { $txt = "INC HL" }; 0x33 { $txt = "INC SP" }
+            0x0B { $txt = "DEC BC" }; 0x1B { $txt = "DEC DE" }; 0x2B { $txt = "DEC HL" }; 0x3B { $txt = "DEC SP" }
+            0x09 { $txt = "ADD HL, BC" }; 0x19 { $txt = "ADD HL, DE" }; 0x29 { $txt = "ADD HL, HL" }; 0x39 { $txt = "ADD HL, SP" }
+            0x07 { $txt = "RLCA" }; 0x0F { $txt = "RRCA" }; 0x17 { $txt = "RLA" }; 0x1F { $txt = "RRA" }
+            0x27 { $txt = "DAA" }; 0x2F { $txt = "CPL" }; 0x37 { $txt = "SCF" }; 0x3F { $txt = "CCF" }
+            0x08 { $txt = "EX AF, AF'" }; 0xD9 { $txt = "EXX" }; 0xEB { $txt = "EX DE, HL" }; 0xE3 { $txt = "EX (SP), HL" }
+            0x10 { $len = 2; $rel = if ($b1 -ge 128) { $b1 - 256 } else { $b1 }; $txt = "DJNZ {0:X4}h" -f (($a0 + 2 + $rel) -band 0xFFFF) }
+            0x18 { $len = 2; $rel = if ($b1 -ge 128) { $b1 - 256 } else { $b1 }; $txt = "JR {0:X4}h" -f (($a0 + 2 + $rel) -band 0xFFFF) }
+            0x20 { $len = 2; $rel = if ($b1 -ge 128) { $b1 - 256 } else { $b1 }; $txt = "JR NZ, {0:X4}h" -f (($a0 + 2 + $rel) -band 0xFFFF) }
+            0x28 { $len = 2; $rel = if ($b1 -ge 128) { $b1 - 256 } else { $b1 }; $txt = "JR Z, {0:X4}h" -f (($a0 + 2 + $rel) -band 0xFFFF) }
+            0x30 { $len = 2; $rel = if ($b1 -ge 128) { $b1 - 256 } else { $b1 }; $txt = "JR NC, {0:X4}h" -f (($a0 + 2 + $rel) -band 0xFFFF) }
+            0x38 { $len = 2; $rel = if ($b1 -ge 128) { $b1 - 256 } else { $b1 }; $txt = "JR C, {0:X4}h" -f (($a0 + 2 + $rel) -band 0xFFFF) }
+            0xC3 { $len = 3; $txt = "JP {0:X4}h" -f $nn }
+            0xC9 { $txt = "RET" }
+            0xCD { $len = 3; $txt = "CALL {0:X4}h" -f $nn }
+            0xE9 { $txt = "JP (HL)" }; 0xF9 { $txt = "LD SP, HL" }
+            0xC1 { $txt = "POP BC" }; 0xD1 { $txt = "POP DE" }; 0xE1 { $txt = "POP HL" }; 0xF1 { $txt = "POP AF" }
+            0xC5 { $txt = "PUSH BC" }; 0xD5 { $txt = "PUSH DE" }; 0xE5 { $txt = "PUSH HL" }; 0xF5 { $txt = "PUSH AF" }
+            0xD3 { $len = 2; $txt = "OUT ({0:X2}h), A" -f $b1 }
+            0xDB { $len = 2; $txt = "IN A, ({0:X2}h)" -f $b1 }
+            0xF3 { $txt = "DI" }; 0xFB { $txt = "EI" }
+            default {
+                if (($op -band 0xC7) -eq 0x04) { $txt = "INC {0}" -f $script:Z80Regs8[($op -shr 3) -band 7] }
+                elseif (($op -band 0xC7) -eq 0x05) { $txt = "DEC {0}" -f $script:Z80Regs8[($op -shr 3) -band 7] }
+                elseif (($op -band 0xC7) -eq 0x06) { $len = 2; $txt = "LD {0}, {1:X2}h" -f $script:Z80Regs8[($op -shr 3) -band 7], $b1 }
+                elseif (($op -band 0xC7) -eq 0xC0) { $txt = "RET {0}" -f $script:Z80CondNames[($op -shr 3) -band 7] }
+                elseif (($op -band 0xC7) -eq 0xC2) { $len = 3; $txt = "JP {0}, {1:X4}h" -f $script:Z80CondNames[($op -shr 3) -band 7], $nn }
+                elseif (($op -band 0xC7) -eq 0xC4) { $len = 3; $txt = "CALL {0}, {1:X4}h" -f $script:Z80CondNames[($op -shr 3) -band 7], $nn }
+                elseif (($op -band 0xC7) -eq 0xC6) { $len = 2; $txt = "{0} {1:X2}h" -f $script:Z80AluNames[($op -shr 3) -band 7], $b1 }
+                elseif (($op -band 0xC7) -eq 0xC7) { $txt = "RST {0:X2}h" -f ($op -band 0x38) }
+                else { $txt = "DB {0:X2}h" -f $op }
+            }
+        }
+    }
+
+    $raw = @()
+    for ($i = 0; $i -lt $len; $i++) {
+        $raw += ("{0:X2}" -f $script:Emu.PeekMem(($a0 + $i) -band 0xFFFF))
+    }
+    return @{
+        Addr   = $a0
+        Length = $len
+        Bytes  = ($raw -join " ").PadRight(11)
+        Text   = $txt
+    }
+}
+
+# ============================================================================
+# 4. MAPA DE TECLAT MSX1 (PPI 8255)
+# ============================================================================
 $script:KeyMap = @{
     [System.Windows.Forms.Keys]::D0 = @(0, 0x01); [System.Windows.Forms.Keys]::D1 = @(0, 0x02)
     [System.Windows.Forms.Keys]::D2 = @(0, 0x04); [System.Windows.Forms.Keys]::D3 = @(0, 0x08)
@@ -1771,7 +2146,7 @@ $script:KeyMap = @{
 }
 
 # ============================================================================
-# 3. INTERFÍCIE WINFORMS, MENÚ DE MAPPERS I BUCLE PRINCIPAL 60 FPS + XINPUT
+# 5. FINESTRA PRINCIPAL WINFORMS I MENÚ DESENVOLUPADOR
 # ============================================================================
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "MSX1 PowerShell Emulator"
@@ -1818,7 +2193,16 @@ $miVol75 = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 75% (Per def
 $miVol100 = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 100%")
 [void]$mAudio.DropDownItems.AddRange(@($miMute, $miVol25, $miVol50, $miVol75, $miVol100))
 
-[void]$menu.Items.AddRange(@($mFile, $mMach, $mMapper, $mAudio))
+$mDev = New-Object System.Windows.Forms.ToolStripMenuItem("Desenvolupador")
+$miDevOpen  = New-Object System.Windows.Forms.ToolStripMenuItem("Depurador Z80 (F8)")
+$miDevCont  = New-Object System.Windows.Forms.ToolStripMenuItem("Pausa / Continua (F5)")
+$miDevInto  = New-Object System.Windows.Forms.ToolStripMenuItem("Pas d'instrucció - Step Into (F11)")
+$miDevOver  = New-Object System.Windows.Forms.ToolStripMenuItem("Saltar subrutina - Step Over (F10)")
+$miDevFrame = New-Object System.Windows.Forms.ToolStripMenuItem("Avançar 1 fotograma - Step Frame (F12)")
+$miDevBpPc  = New-Object System.Windows.Forms.ToolStripMenuItem("Alternar Breakpoint a PC (F9)")
+[void]$mDev.DropDownItems.AddRange(@($miDevOpen, $miDevCont, $miDevInto, $miDevOver, $miDevFrame, $miDevBpPc))
+
+[void]$menu.Items.AddRange(@($mFile, $mMach, $mMapper, $mAudio, $mDev))
 $form.MainMenuStrip = $menu
 $form.Controls.Add($menu)
 
@@ -1837,36 +2221,461 @@ $pictureBox.Add_Paint({
     $e.Graphics.DrawImage($bitmap, $pictureBox.ClientRectangle)
 })
 
+function Blit-Screen {
+    $bmpData = $bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $bitmap.PixelFormat)
+    [System.Runtime.InteropServices.Marshal]::Copy($script:Emu.FrameBuffer, 0, $bmpData.Scan0, $script:Emu.FrameBuffer.Length)
+    $bitmap.UnlockBits($bmpData)
+    $pictureBox.Invalidate()
+}
+
+# ============================================================================
+# 6. FINESTRA NO MODAL DEL DEPURADOR Z80 (FASE 1)
+# ============================================================================
+$dbgBg     = [System.Drawing.Color]::FromArgb(24, 26, 32)
+$dbgPanel  = [System.Drawing.Color]::FromArgb(34, 38, 46)
+$dbgText   = [System.Drawing.Color]::FromArgb(230, 234, 240)
+$dbgAccent = [System.Drawing.Color]::FromArgb(84, 85, 237)
+$fontMono  = New-Object System.Drawing.Font("Consolas", 9.5)
+$fontMonoS = New-Object System.Drawing.Font("Consolas", 8.8)
+$fontUi    = New-Object System.Drawing.Font("Segoe UI", 9.0)
+
+$script:DebugForm = New-Object System.Windows.Forms.Form
+$script:DebugForm.Text = "Depurador Z80 — MSX1 PowerShell"
+$script:DebugForm.ClientSize = New-Object System.Drawing.Size(790, 560)
+$script:DebugForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+$script:DebugForm.BackColor = $dbgBg
+$script:DebugForm.ForeColor = $dbgText
+$script:DebugForm.KeyPreview = $true
+
+function New-DbgButton([string]$Text, [int]$X, [int]$Y, [int]$W) {
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = $Text
+    $btn.Location = New-Object System.Drawing.Point($X, $Y)
+    $btn.Size = New-Object System.Drawing.Size($W, 28)
+    $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btn.BackColor = $dbgPanel
+    $btn.ForeColor = $dbgText
+    $btn.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(70, 76, 90)
+    $btn.Font = $fontUi
+    return $btn
+}
+
+# Barra d'execució superior
+$btnDbgRun   = New-DbgButton "Continua (F5)" 10 10 105
+$btnDbgPause = New-DbgButton "Pausa"         120 10 62
+$btnDbgInto  = New-DbgButton "Into (F11)"    187 10 85
+$btnDbgOver  = New-DbgButton "Over (F10)"    277 10 85
+$btnDbgFrame = New-DbgButton "Frame (F12)"   367 10 92
+$btnDbgReset = New-DbgButton "Reset"         464 10 60
+
+$script:LblDbgStatus = New-Object System.Windows.Forms.Label
+$script:LblDbgStatus.Location = New-Object System.Drawing.Point(535, 14)
+$script:LblDbgStatus.Size = New-Object System.Drawing.Size(245, 22)
+$script:LblDbgStatus.Font = New-Object System.Drawing.Font("Consolas", 9.5, [System.Drawing.FontStyle]::Bold)
+$script:LblDbgStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
+$script:LblDbgStatus.Text = "EXECUCIÓ"
+$script:LblDbgStatus.ForeColor = [System.Drawing.Color]::LightGreen
+
+$script:DebugForm.Controls.AddRange(@($btnDbgRun, $btnDbgPause, $btnDbgInto, $btnDbgOver, $btnDbgFrame, $btnDbgReset, $script:LblDbgStatus))
+
+# Columna esquerra: Desensamblador Z80
+$lblDisTitle = New-Object System.Windows.Forms.Label
+$lblDisTitle.Text = "Desensamblador Z80 (doble clic o F9 = alternar Breakpoint)"
+$lblDisTitle.Location = New-Object System.Drawing.Point(10, 48)
+$lblDisTitle.Size = New-Object System.Drawing.Size(460, 18)
+$lblDisTitle.Font = $fontUi
+$lblDisTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+
+$script:LstDisasm = New-Object System.Windows.Forms.ListBox
+$script:LstDisasm.Location = New-Object System.Drawing.Point(10, 68)
+$script:LstDisasm.Size = New-Object System.Drawing.Size(460, 326)
+$script:LstDisasm.Font = $fontMono
+$script:LstDisasm.BackColor = $dbgPanel
+$script:LstDisasm.ForeColor = $dbgText
+$script:LstDisasm.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LstDisasm.IntegralHeight = $false
+
+# Columna esquerra inferior: Gestió de Breakpoints
+$lblBpTitle = New-Object System.Windows.Forms.Label
+$lblBpTitle.Text = "Breakpoints (Adreça Hex + Banc opcional: -1 = qualsevol banc)"
+$lblBpTitle.Location = New-Object System.Drawing.Point(10, 404)
+$lblBpTitle.Size = New-Object System.Drawing.Size(460, 18)
+$lblBpTitle.Font = $fontUi
+$lblBpTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+
+$txtBpAddr = New-Object System.Windows.Forms.TextBox
+$txtBpAddr.Location = New-Object System.Drawing.Point(10, 426)
+$txtBpAddr.Size = New-Object System.Drawing.Size(76, 24)
+$txtBpAddr.Font = $fontMono
+$txtBpAddr.BackColor = $dbgPanel
+$txtBpAddr.ForeColor = $dbgText
+$txtBpAddr.Text = "4000"
+
+$txtBpBank = New-Object System.Windows.Forms.TextBox
+$txtBpBank.Location = New-Object System.Drawing.Point(92, 426)
+$txtBpBank.Size = New-Object System.Drawing.Size(42, 24)
+$txtBpBank.Font = $fontMono
+$txtBpBank.BackColor = $dbgPanel
+$txtBpBank.ForeColor = $dbgText
+$txtBpBank.Text = "-1"
+
+$btnBpAdd   = New-DbgButton "+ Afegir" 142 424 76
+$btnBpDel   = New-DbgButton "Treure"   224 424 70
+$btnBpClear = New-DbgButton "Netejar"  300 424 74
+
+$script:LstBp = New-Object System.Windows.Forms.ListBox
+$script:LstBp.Location = New-Object System.Drawing.Point(10, 456)
+$script:LstBp.Size = New-Object System.Drawing.Size(460, 94)
+$script:LstBp.Font = $fontMonoS
+$script:LstBp.BackColor = $dbgPanel
+$script:LstBp.ForeColor = [System.Drawing.Color]::FromArgb(255, 190, 120)
+$script:LstBp.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LstBp.IntegralHeight = $false
+
+$script:DebugForm.Controls.AddRange(@($lblDisTitle, $script:LstDisasm, $lblBpTitle, $txtBpAddr, $txtBpBank, $btnBpAdd, $btnBpDel, $btnBpClear, $script:LstBp))
+
+# Columna dreta: Registres, MMU/VDP/Cicles i Pila (SP)
+$lblRegsTitle = New-Object System.Windows.Forms.Label
+$lblRegsTitle.Text = "Registres CPU Z80A i Flags"
+$lblRegsTitle.Location = New-Object System.Drawing.Point(482, 48)
+$lblRegsTitle.Size = New-Object System.Drawing.Size(298, 18)
+$lblRegsTitle.Font = $fontUi
+$lblRegsTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+
+$script:LblRegs = New-Object System.Windows.Forms.Label
+$script:LblRegs.Location = New-Object System.Drawing.Point(482, 68)
+$script:LblRegs.Size = New-Object System.Drawing.Size(298, 182)
+$script:LblRegs.Font = $fontMonoS
+$script:LblRegs.BackColor = $dbgPanel
+$script:LblRegs.ForeColor = $dbgText
+$script:LblRegs.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LblRegs.Padding = New-Object System.Windows.Forms.Padding(8, 6, 6, 6)
+
+$lblSysTitle = New-Object System.Windows.Forms.Label
+$lblSysTitle.Text = "MMU (Eslots), Mapper i Cicles"
+$lblSysTitle.Location = New-Object System.Drawing.Point(482, 258)
+$lblSysTitle.Size = New-Object System.Drawing.Size(298, 18)
+$lblSysTitle.Font = $fontUi
+$lblSysTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+
+$script:LblSys = New-Object System.Windows.Forms.Label
+$script:LblSys.Location = New-Object System.Drawing.Point(482, 278)
+$script:LblSys.Size = New-Object System.Drawing.Size(298, 116)
+$script:LblSys.Font = $fontMonoS
+$script:LblSys.BackColor = $dbgPanel
+$script:LblSys.ForeColor = [System.Drawing.Color]::FromArgb(145, 225, 255)
+$script:LblSys.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LblSys.Padding = New-Object System.Windows.Forms.Padding(8, 6, 6, 6)
+
+$lblStackTitle = New-Object System.Windows.Forms.Label
+$lblStackTitle.Text = "Pila (Stack - SP)"
+$lblStackTitle.Location = New-Object System.Drawing.Point(482, 404)
+$lblStackTitle.Size = New-Object System.Drawing.Size(298, 18)
+$lblStackTitle.Font = $fontUi
+$lblStackTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+
+$script:LstStack = New-Object System.Windows.Forms.ListBox
+$script:LstStack.Location = New-Object System.Drawing.Point(482, 424)
+$script:LstStack.Size = New-Object System.Drawing.Size(298, 126)
+$script:LstStack.Font = $fontMonoS
+$script:LstStack.BackColor = $dbgPanel
+$script:LstStack.ForeColor = $dbgText
+$script:LstStack.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LstStack.IntegralHeight = $false
+
+$script:DebugForm.Controls.AddRange(@($lblRegsTitle, $script:LblRegs, $lblSysTitle, $script:LblSys, $lblStackTitle, $script:LstStack))
+
+# ============================================================================
+# 7. ACCIONS I REFRESC DEL DEPURADOR Z80
+# ============================================================================
+function Refresh-BreakpointList {
+    $script:LstBp.BeginUpdate()
+    $script:LstBp.Items.Clear()
+    $addrs = $script:Emu.GetBreakpointAddresses()
+    foreach ($a in $addrs) {
+        $bk = $script:Emu.BreakpointBanks[$a]
+        $bkTxt = if ($bk -lt 0) { "Qualsevol banc" } else { "Banc $bk" }
+        [void]$script:LstBp.Items.Add(("0x{0:X4}  [{1}]" -f $a, $bkTxt))
+    }
+    $script:LstBp.EndUpdate()
+}
+
+function Update-DebuggerView([string]$StatusOverride = "") {
+    if (-not $script:DebugForm.Visible) { return }
+    if ($StatusOverride) { $script:DebugStatusText = $StatusOverride }
+    elseif ($script:Paused) { $script:DebugStatusText = "PAUSAT" }
+    else { $script:DebugStatusText = "EXECUCIÓ" }
+
+    $script:LblDbgStatus.Text = $script:DebugStatusText
+    $script:LblDbgStatus.ForeColor = if ($script:DebugStatusText -like "BREAKPOINT*") {
+        [System.Drawing.Color]::Tomato
+    } elseif ($script:Paused) {
+        [System.Drawing.Color]::Gold
+    } else {
+        [System.Drawing.Color]::LightGreen
+    }
+
+    $e = $script:Emu
+    $f = $e.F
+    $fl = "{0}{1}-{2}-{3}{4}{5}" -f `
+        $(if (($f -band 0x80) -ne 0) {"S"} else {"."}),
+        $(if (($f -band 0x40) -ne 0) {"Z"} else {"."}),
+        $(if (($f -band 0x10) -ne 0) {"H"} else {"."}),
+        $(if (($f -band 0x04) -ne 0) {"P"} else {"."}),
+        $(if (($f -band 0x02) -ne 0) {"N"} else {"."}),
+        $(if (($f -band 0x01) -ne 0) {"C"} else {"."})
+
+    $script:LblRegs.Text = @(
+        ("PC: {0:X4}    SP:  {1:X4}" -f $e.PC, $e.SP)
+        ("AF: {0:X2}{1:X2}    AF': {2:X2}{3:X2}" -f $e.A, $e.F, $e.A2, $e.F2)
+        ("BC: {0:X2}{1:X2}    BC': {2:X2}{3:X2}" -f $e.B, $e.C, $e.B2, $e.C2)
+        ("DE: {0:X2}{1:X2}    DE': {2:X2}{3:X2}" -f $e.D, $e.E, $e.D2, $e.E2)
+        ("HL: {0:X2}{1:X2}    HL': {2:X2}{3:X2}" -f $e.H, $e.L, $e.H2, $e.L2)
+        ("IX: {0:X4}    IY:  {1:X4}" -f $e.IX, $e.IY)
+        ("I:  {0:X2}      R:   {1:X2}" -f $e.I, $e.R)
+        ("Flags: [{0}]" -f $fl)
+        ("IFF1:{0} IFF2:{1} HALT:{2}" -f [int]$e.IFF1, [int]$e.IFF2, [int]$e.Halted)
+    ) -join "`r`n"
+
+    $a8 = $e.PortA8
+    $p0 = $a8 -band 3; $p1 = ($a8 -shr 2) -band 3; $p2 = ($a8 -shr 4) -band 3; $p3 = ($a8 -shr 6) -band 3
+    $mb = $e.MapperBanks
+    $curBank = $e.GetBankForAddr($e.PC)
+    $bkInfo = if ($curBank -ge 0) { "Banc PC: $curBank" } else { "Banc PC: -" }
+    $script:LblSys.Text = @(
+        ("Port A8: {0:X2}h [S{1} S{2} S{3} S{4}]" -f $a8, $p0, $p1, $p2, $p3)
+        ("Mapper:  {0} [{1},{2},{3},{4}]" -f $script:MapperNames[$script:ActiveMapper], $mb[0], $mb[1], $mb[2], $mb[3])
+        ("{0} | VDP R1:{1:X2} R7:{2:X2}" -f $bkInfo, $e.VdpRegs[1], $e.VdpRegs[7])
+        ("Scanline: {0:D3}/262 (Cyc:{1:D3})" -f $e.CurrentScanline, $e.ScanlineCycles)
+        ("Delta: +{0} cyc" -f $script:LastCycleDelta)
+        ("Total: {0:N0} cyc" -f $e.TotalCycles)
+    ) -join "`r`n"
+
+    # Desensamblat de 19 instruccions a partir de PC
+    $script:LstDisasm.BeginUpdate()
+    $script:LstDisasm.Items.Clear()
+    $cur = $e.PC
+    for ($i = 0; $i -lt 19; $i++) {
+        $d = Disassemble-Z80At $cur
+        $pcMark = if ($i -eq 0) { ">>" } else { "  " }
+        $bpMark = if ($e.Breakpoints[$cur]) { "*" } else { " " }
+        $line = "{0}{1} {2:X4}  {3} {4}" -f $pcMark, $bpMark, $d.Addr, $d.Bytes, $d.Text
+        [void]$script:LstDisasm.Items.Add($line)
+        $cur = ($cur + $d.Length) -band 0xFFFF
+    }
+    $script:LstDisasm.EndUpdate()
+
+    # Pila (8 words a partir de SP)
+    $script:LstStack.BeginUpdate()
+    $script:LstStack.Items.Clear()
+    for ($i = 0; $i -lt 8; $i++) {
+        $sa = ($e.SP + ($i * 2)) -band 0xFFFF
+        $lo = $e.PeekMem($sa)
+        $hi = $e.PeekMem(($sa + 1) -band 0xFFFF)
+        $w  = $lo -bor ($hi -shl 8)
+        $mark = if ($i -eq 0) { " <- SP" } else { "" }
+        [void]$script:LstStack.Items.Add(("{0:X4}: {1:X4}{2}" -f $sa, $w, $mark))
+    }
+    $script:LstStack.EndUpdate()
+}
+
+function Open-DebuggerWindow {
+    if (-not $script:DebugForm.Visible) {
+        $script:DebugForm.Location = New-Object System.Drawing.Point(($form.Right + 8), $form.Top)
+        $script:DebugForm.Show()
+    } else {
+        $script:DebugForm.BringToFront()
+    }
+    Refresh-BreakpointList
+    Update-DebuggerView
+}
+
+function Invoke-DebugPause([string]$Reason = "PAUSAT") {
+    $script:Paused = $true
+    $script:Audio.ResetQueue()
+    $script:LastCycleDelta = $script:Emu.TotalCycles - $script:LastPauseCycles
+    $script:LastPauseCycles = $script:Emu.TotalCycles
+    Blit-Screen
+    Update-DebuggerView $Reason
+}
+
+function Invoke-DebugContinue {
+    $script:Emu.TempBreakAddr = -1
+    if ($script:Emu.Breakpoints[$script:Emu.PC]) { $script:Emu.SkipFirstBreak = $true }
+    $script:LastPauseCycles = $script:Emu.TotalCycles
+    $script:Paused = $false
+    Update-DebuggerView "EXECUCIÓ"
+}
+
+function Invoke-DebugStepInto {
+    if (-not $script:Paused) {
+        Invoke-DebugPause "PAUSAT"
+        return
+    }
+    $script:Audio.ResetQueue()
+    $delta = $script:Emu.StepInstruction()
+    $script:LastCycleDelta = $delta
+    $script:LastPauseCycles = $script:Emu.TotalCycles
+    Blit-Screen
+    Update-DebuggerView "PAUSAT (Step Into)"
+}
+
+function Invoke-DebugStepOver {
+    if (-not $script:Paused) {
+        Invoke-DebugPause "PAUSAT"
+        return
+    }
+    $target = $script:Emu.GetStepOverTarget($script:Emu.PC)
+    if ($target -lt 0) {
+        Invoke-DebugStepInto
+    } else {
+        $script:Emu.TempBreakAddr = $target
+        $script:Emu.SkipFirstBreak = $true
+        $script:LastPauseCycles = $script:Emu.TotalCycles
+        $script:Paused = $false
+        Update-DebuggerView ("STEP OVER -> 0x{0:X4}" -f $target)
+    }
+}
+
+function Invoke-DebugStepFrame {
+    $script:Paused = $true
+    $script:Audio.ResetQueue()
+    if ($script:Emu.Breakpoints[$script:Emu.PC]) { $script:Emu.SkipFirstBreak = $true }
+    $before = $script:Emu.TotalCycles
+    $hit = $script:Emu.StepFrame()
+    $script:LastCycleDelta = $script:Emu.TotalCycles - $before
+    $script:LastPauseCycles = $script:Emu.TotalCycles
+    Blit-Screen
+    if ($hit) { Update-DebuggerView ("BREAKPOINT 0x{0:X4}" -f $script:Emu.LastBreakAddr) }
+    else { Update-DebuggerView "PAUSAT (Step Frame)" }
+}
+
+function Toggle-BreakpointAt([int]$Addr, [int]$Bank = -1) {
+    $a = $Addr -band 0xFFFF
+    if ($script:Emu.Breakpoints[$a]) { $script:Emu.ClearBreakpoint($a) }
+    else { $script:Emu.SetBreakpoint($a, $Bank) }
+    Refresh-BreakpointList
+    Update-DebuggerView
+}
+
+function Handle-DebugShortcut([System.Windows.Forms.Keys]$Key, [bool]$FromDebuggerForm) {
+    switch ($Key) {
+        ([System.Windows.Forms.Keys]::F8)  { Open-DebuggerWindow; return $true }
+        ([System.Windows.Forms.Keys]::F9)  {
+            $addr = $script:Emu.PC
+            if ($FromDebuggerForm -and $script:LstDisasm.SelectedItem -and ($script:LstDisasm.SelectedItem -match '([0-9A-F]{4})')) {
+                $addr = [Convert]::ToInt32($Matches[1], 16)
+            }
+            Toggle-BreakpointAt $addr -1
+            return $true
+        }
+        ([System.Windows.Forms.Keys]::F10) { Invoke-DebugStepOver; return $true }
+        ([System.Windows.Forms.Keys]::F11) { Invoke-DebugStepInto; return $true }
+        ([System.Windows.Forms.Keys]::F12) { Invoke-DebugStepFrame; return $true }
+        ([System.Windows.Forms.Keys]::F5)  {
+            if ($FromDebuggerForm -or $script:Paused -or $script:DebugForm.Visible) {
+                if ($script:Paused) { Invoke-DebugContinue } else { Invoke-DebugPause "PAUSAT" }
+                return $true
+            }
+            return $false
+        }
+        default { return $false }
+    }
+}
+
+# Events de la finestra del depurador
+$btnDbgRun.Add_Click({ Invoke-DebugContinue })
+$btnDbgPause.Add_Click({ Invoke-DebugPause "PAUSAT" })
+$btnDbgInto.Add_Click({ Invoke-DebugStepInto })
+$btnDbgOver.Add_Click({ Invoke-DebugStepOver })
+$btnDbgFrame.Add_Click({ Invoke-DebugStepFrame })
+$btnDbgReset.Add_Click({
+    $script:Audio.ResetQueue()
+    $script:Emu.Reset()
+    $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L
+    Blit-Screen
+    Update-DebuggerView
+})
+
+$script:LstDisasm.Add_DoubleClick({
+    if ($script:LstDisasm.SelectedItem -and ($script:LstDisasm.SelectedItem -match '([0-9A-F]{4})')) {
+        $addr = [Convert]::ToInt32($Matches[1], 16)
+        Toggle-BreakpointAt $addr -1
+    }
+})
+
+$btnBpAdd.Add_Click({
+    $raw = $txtBpAddr.Text.Trim() -replace '^(?i)(0x|\$)', '' -replace '(?i)h$', ''
+    $addr = 0
+    if ([int]::TryParse($raw, [System.Globalization.NumberStyles]::HexNumber, $null, [ref]$addr)) {
+        $bank = -1
+        [void][int]::TryParse($txtBpBank.Text.Trim(), [ref]$bank)
+        $script:Emu.SetBreakpoint(($addr -band 0xFFFF), $bank)
+        Refresh-BreakpointList
+        Update-DebuggerView
+    }
+})
+
+$btnBpDel.Add_Click({
+    if ($script:LstBp.SelectedItem -and ($script:LstBp.SelectedItem -match '0x([0-9A-F]{4})')) {
+        $addr = [Convert]::ToInt32($Matches[1], 16)
+        $script:Emu.ClearBreakpoint($addr)
+        Refresh-BreakpointList
+        Update-DebuggerView
+    }
+})
+
+$btnBpClear.Add_Click({
+    $script:Emu.ClearAllBreakpoints()
+    Refresh-BreakpointList
+    Update-DebuggerView
+})
+
+$script:DebugForm.Add_KeyDown({
+    param($s, $e)
+    if (Handle-DebugShortcut $e.KeyCode $true) {
+        $e.Handled = $true
+        $e.SuppressKeyPress = $true
+    }
+})
+
+$script:DebugForm.Add_FormClosing({
+    param($s, $e)
+    if ($e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
+        $e.Cancel = $true
+        $script:DebugForm.Hide()
+    }
+})
+
+# ============================================================================
+# 8. EVENTS DELS MENÚS PRINCIPALS, DRAG & DROP I TECLAT
+# ============================================================================
 function Set-MapperSelection([int]$Mode, [System.Windows.Forms.ToolStripMenuItem]$SelectedItem) {
     foreach ($it in $mapperMenuItems) { $it.Checked = ($it -eq $SelectedItem) }
     $script:ForcedMapper = $Mode
-    if ($null -ne $script:RomBytes) { Apply-LoadedCartridge }
+    if ($null -ne $script:RomBytes) { Apply-LoadedCartridge; Update-DebuggerView }
 }
 
-# Events de menú
 $miBios.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Filter = "MSX1 BIOS (*.rom)|*.rom|Tots els fitxers (*.*)|*.*"
     $ofd.InitialDirectory = $scriptDir
-    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [void](Load-BiosFromFile $ofd.FileName) }
+    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [void](Load-BiosFromFile $ofd.FileName); Update-DebuggerView }
 })
 $miCart.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Filter = "Cartutx MSX1 (*.rom)|*.rom|Tots els fitxers (*.*)|*.*"
     $ofd.InitialDirectory = $scriptDir
-    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Load-CartridgeFromFile $ofd.FileName }
+    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Load-CartridgeFromFile $ofd.FileName; Update-DebuggerView }
 })
 $miEject.Add_Click({
-    $script:Audio.ResetQueue()
-    $script:Emu.ClearCartridge()
-    $script:Emu.Reset()
-    $script:RomBytes = $null
-    $script:RomLoaded = "Cap"
-    $script:ActiveMapper = 0
+    $script:Audio.ResetQueue(); $script:Emu.ClearCartridge(); $script:Emu.Reset()
+    $script:RomBytes = $null; $script:RomLoaded = "Cap"; $script:ActiveMapper = 0
+    Update-DebuggerView
 })
 $miExit.Add_Click({ $form.Close() })
-$miReset.Add_Click({ $script:Audio.ResetQueue(); $script:Emu.Reset() })
-$miPause.Add_Click({ $script:Paused = -not $script:Paused; if ($script:Paused) { $script:Audio.ResetQueue() } })
+$miReset.Add_Click({ $script:Audio.ResetQueue(); $script:Emu.Reset(); $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L; Update-DebuggerView })
+$miPause.Add_Click({ if ($script:Paused) { Invoke-DebugContinue } else { Invoke-DebugPause "PAUSAT" } })
 $mi2x.Add_Click({ $pictureBox.Size = New-Object System.Drawing.Size(512, 384); $form.ClientSize = New-Object System.Drawing.Size(512, (384 + $menu.Height)) })
 $mi3x.Add_Click({ $pictureBox.Size = New-Object System.Drawing.Size(768, 576); $form.ClientSize = New-Object System.Drawing.Size(768, (576 + $menu.Height)) })
 
@@ -1883,11 +2692,18 @@ $miVol50.Add_Click({ $script:Emu.AudioVolume = 0.50 })
 $miVol75.Add_Click({ $script:Emu.AudioVolume = 0.75 })
 $miVol100.Add_Click({ $script:Emu.AudioVolume = 1.00 })
 
+$miDevOpen.Add_Click({ Open-DebuggerWindow })
+$miDevCont.Add_Click({ if ($script:Paused) { Invoke-DebugContinue } else { Invoke-DebugPause "PAUSAT" } })
+$miDevInto.Add_Click({ Invoke-DebugStepInto })
+$miDevOver.Add_Click({ Invoke-DebugStepOver })
+$miDevFrame.Add_Click({ Invoke-DebugStepFrame })
+$miDevBpPc.Add_Click({ Toggle-BreakpointAt $script:Emu.PC -1 })
+
 $miDump.Add_Click({
     $b = $script:Emu.MapperBanks
-    Write-Host ("PC=0x{0:X4} A8=0x{1:X2} | Mapper={2} Bancs=[{3},{4},{5},{6}] | Joy1=0x{7:X2} Joy2=0x{8:X2}" -f `
+    Write-Host ("PC=0x{0:X4} A8=0x{1:X2} | Mapper={2} Bancs=[{3},{4},{5},{6}] | Joy1=0x{7:X2} Joy2=0x{8:X2} | BPs={9}" -f `
         $script:Emu.PC, $script:Emu.PortA8, $script:MapperNames[$script:ActiveMapper], $b[0], $b[1], $b[2], $b[3], `
-        $script:Emu.JoyState[0], $script:Emu.JoyState[1]) -ForegroundColor Magenta
+        $script:Emu.JoyState[0], $script:Emu.JoyState[1], $script:Emu.BreakpointCount) -ForegroundColor Magenta
 })
 
 $form.Add_DragEnter({
@@ -1900,11 +2716,17 @@ $form.Add_DragDrop({
     if ($files.Length -gt 0) {
         if (Test-Msx1BiosFile $files[0]) { [void](Load-BiosFromFile $files[0]) }
         else { Load-CartridgeFromFile $files[0] }
+        Update-DebuggerView
     }
 })
 
 $form.Add_KeyDown({
     param($s, $e)
+    if (Handle-DebugShortcut $e.KeyCode $false) {
+        $e.Handled = $true
+        $e.SuppressKeyPress = $true
+        return
+    }
     $entry = $script:KeyMap[$e.KeyCode]
     if ($null -ne $entry) {
         $script:Emu.KeyMatrix[$entry[0]] = [byte]($script:Emu.KeyMatrix[$entry[0]] -band (-bnot $entry[1]) -band 0xFF)
@@ -1921,51 +2743,67 @@ $form.Add_KeyUp({
 
 $form.Show()
 
-$sw = [System.Diagnostics.Stopwatch]::StartNew()
-$fpsTimer = [System.Diagnostics.Stopwatch]::StartNew()
+# ============================================================================
+# 9. BUCLE PRINCIPAL (60 FPS + XINPUT + GESTIÓ DE BREAKPOINTS)
+# ============================================================================
+$sw        = [System.Diagnostics.Stopwatch]::StartNew()
+$fpsTimer  = [System.Diagnostics.Stopwatch]::StartNew()
+$dbgTimer  = [System.Diagnostics.Stopwatch]::StartNew()
 $framesInSec = 0
-$padCount = 0
+$padCount    = 0
 
 try {
     while ($form.Visible) {
         $frameStart = $sw.Elapsed.TotalMilliseconds
-
-        # Sondeig de comandaments XInput (Ports 1 i 2 -> PSG Reg 14/15)
-        $padCount = [XInputBridgeV2]::Poll($script:Emu.JoyState)
+        $padCount = [XInputBridgeV3]::Poll($script:Emu.JoyState)
 
         if (-not $script:Paused) {
-            $script:Emu.RunFrame()
+            $hit = $script:Emu.RunFrame()
             if ($script:Audio.IsOpen -and $script:Emu.AudioSamples -gt 0) {
                 $script:Audio.Submit($script:Emu.AudioBuffer, $script:Emu.AudioSamples)
             }
+            if ($hit) {
+                $reason = if ($script:Emu.TempBreakHit) { "PAUSAT (Step Over)" } else { "BREAKPOINT 0x{0:X4}" -f $script:Emu.LastBreakAddr }
+                if (-not $script:DebugForm.Visible) { Open-DebuggerWindow }
+                Invoke-DebugPause $reason
+            } else {
+                Blit-Screen
+            }
+        } else {
+            [System.Threading.Thread]::Sleep(15)
         }
 
-        $bmpData = $bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $bitmap.PixelFormat)
-        [System.Runtime.InteropServices.Marshal]::Copy($script:Emu.FrameBuffer, 0, $bmpData.Scan0, $script:Emu.FrameBuffer.Length)
-        $bitmap.UnlockBits($bmpData)
-
-        $pictureBox.Invalidate()
         [System.Windows.Forms.Application]::DoEvents()
+
+        # Refresc en viu del depurador a 4 Hz mentre l'emulador corre
+        if (-not $script:Paused -and $script:DebugForm.Visible -and $dbgTimer.ElapsedMilliseconds -ge 250) {
+            Update-DebuggerView
+            $dbgTimer.Restart()
+        }
 
         $framesInSec++
         if ($fpsTimer.ElapsedMilliseconds -ge 500) {
-            $fps = [Math]::Round($framesInSec / ($fpsTimer.ElapsedMilliseconds / 1000.0), 1)
+            $fps = if ($script:Paused) { 0.0 } else { [Math]::Round($framesInSec / ($fpsTimer.ElapsedMilliseconds / 1000.0), 1) }
             $mapInfo = if ($null -ne $script:RomBytes) { $script:MapperNames[$script:ActiveMapper] } else { "BASIC" }
             $padInfo = if ($padCount -gt 0) { " | PAD:$padCount" } else { "" }
-            $form.Text = "MSX1 PS | {0} FPS | {1}{2} | {3}" -f $fps, $mapInfo, $padInfo, $script:RomLoaded
+            $dbgInfo = if ($script:Paused) { " | PAUSA" } elseif ($script:Emu.BreakpointCount -gt 0) { " | BP:$($script:Emu.BreakpointCount)" } else { "" }
+            $form.Text = "MSX1 PS | {0} FPS | {1}{2}{3} | {4}" -f $fps, $mapInfo, $padInfo, $dbgInfo, $script:RomLoaded
             $framesInSec = 0
             $fpsTimer.Restart()
         }
 
-        $queued = $script:Audio.GetQueuedCount()
-        $elapsed = $sw.Elapsed.TotalMilliseconds - $frameStart
-        if ($queued -ge 4 -and $elapsed -lt 16.0) {
-            [System.Threading.Thread]::Sleep([int](16.0 - $elapsed))
-        } elseif ($elapsed -lt 15.0 -and -not $script:Audio.IsOpen) {
-            [System.Threading.Thread]::Sleep([int](15.0 - $elapsed))
+        if (-not $script:Paused) {
+            $queued = $script:Audio.GetQueuedCount()
+            $elapsed = $sw.Elapsed.TotalMilliseconds - $frameStart
+            if ($queued -ge 4 -and $elapsed -lt 16.0) {
+                [System.Threading.Thread]::Sleep([int](16.0 - $elapsed))
+            } elseif ($elapsed -lt 15.0 -and -not $script:Audio.IsOpen) {
+                [System.Threading.Thread]::Sleep([int](15.0 - $elapsed))
+            }
         }
     }
 } finally {
+    if ($script:DebugForm -and -not $script:DebugForm.IsDisposed) { $script:DebugForm.Dispose() }
     $script:Audio.Dispose()
     $bitmap.Dispose()
 }

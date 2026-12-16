@@ -1,8 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Emulador d'MSX1 (Z80A + TMS9918A + PSG AY-3-8910 + Konami SCC + Mappers + XInput + Depurador Z80)
-    en PowerShell i .NET.
+    Emulador d'MSX1 (Z80A + TMS9918A + PSG AY-3-8910 + Konami SCC + Mappers + XInput
+    + Depurador Z80 + Visor Hexadecimal + Inspector VDP) en PowerShell i .NET.
     Codi generat amb assistència de Gemini.
 #>
 param(
@@ -14,15 +14,15 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
 # ============================================================================
-# 1. NUCLI COMPILAT .NET: Z80A + TMS9918A + PSG + KONAMI SCC + MAPPERS + DEBUG
-#    Compatible amb C# 5.0 (Windows PowerShell 5.1 i PowerShell 7)
+# 1. NUCLI COMPILAT .NET: Z80A + TMS9918A + PSG + KONAMI SCC + MAPPERS + DEV FASE 1-2
+#    Compatible amb C# 5.0 (Windows PowerShell 5.1 i PowerShell 7+)
 # ============================================================================
 $csCode = @'
 using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-public class XInputBridgeV3
+public class XInputBridgeV4
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct XINPUT_GAMEPAD
@@ -100,7 +100,7 @@ public class XInputBridgeV3
     }
 }
 
-public class WaveOutPlayerV3 : IDisposable
+public class WaveOutPlayerV4 : IDisposable
 {
     private const uint WAVE_MAPPER = 0xFFFFFFFF;
     private const ushort WAVE_FORMAT_PCM = 1;
@@ -159,7 +159,7 @@ public class WaveOutPlayerV3 : IDisposable
     public bool IsOpen { get; private set; }
     public int LastError { get; private set; }
 
-    public WaveOutPlayerV3(int sampleRate)
+    public WaveOutPlayerV4(int sampleRate)
     {
         hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
         WAVEFORMATEX fmt = new WAVEFORMATEX();
@@ -285,7 +285,7 @@ public class WaveOutPlayerV3 : IDisposable
     }
 }
 
-public class Msx1CoreV3
+public class Msx1CoreV4
 {
     public const int SampleRate = 44100;
     private const double CpuClockHz = 3579545.0;
@@ -299,11 +299,11 @@ public class Msx1CoreV3
     // Mappers de cartutx (0=Plain, 1=Konami, 2=KonamiSCC, 3=ASCII8, 4=ASCII16)
     public int CartMapper = 0;
     private byte[][] CartBanks;
-    private int CartBankCount = 0;
+    public int CartBankCount = 0;
     public int[] MapperBanks = new int[4];
 
     // Xip de so Konami SCC (K051649)
-    private bool SccActive = false;
+    public bool SccActive = false;
     private byte[] SccWave = new byte[128];
     private int[] SccFreq = new int[5];
     private int[] SccVol = new int[5];
@@ -359,6 +359,12 @@ public class Msx1CoreV3
     private int VdpReadBuffer;
     public int[] FrameBuffer;
     private bool[] SpriteMask;
+    public bool[] SpriteDropped = new bool[32];
+
+    // Buffers reutilitzables per a l'Inspector VDP (Fase 2)
+    public int[] PatternBuffer = new int[256 * 192];
+    public int[] NameTableBuffer = new int[256 * 192];
+    public int[] SpriteAtlasBuffer = new int[128 * 64];
 
     private static readonly int[] Palette = new int[] {
         0x000000, 0x000000, 0x21C842, 0x5EDC78,
@@ -367,7 +373,7 @@ public class Msx1CoreV3
         0x21B03B, 0xC95BBA, 0xCCCCCC, 0xFFFFFF
     };
 
-    // Registres Z80A (principals i alternatius exposats per al depurador)
+    // Registres Z80A
     public int A, F, B, C, D, E, H, L;
     public int A2, F2, B2, C2, D2, E2, H2, L2;
     public int IX, IY, SP, PC, I, R;
@@ -378,7 +384,7 @@ public class Msx1CoreV3
     public int ScanlineCycles;
     private int Cycles;
 
-    // Depurador Fase 1 (zero penalització quan DebugEnabled == false i TempBreakAddr < 0)
+    // Depurador Fase 1
     public bool DebugEnabled = false;
     public bool[] Breakpoints = new bool[65536];
     public int[] BreakpointBanks = new int[65536];
@@ -391,7 +397,7 @@ public class Msx1CoreV3
 
     private static readonly byte[] SZP = new byte[256];
 
-    static Msx1CoreV3()
+    static Msx1CoreV4()
     {
         for (int i = 0; i < 256; i++)
         {
@@ -404,7 +410,7 @@ public class Msx1CoreV3
         }
     }
 
-    public Msx1CoreV3()
+    public Msx1CoreV4()
     {
         Slots8 = new byte[4][][];
         for (int s = 0; s < 4; s++)
@@ -475,6 +481,7 @@ public class Msx1CoreV3
         PsgRegs[15] = 0xFF;
         for (int i = 0; i < 11; i++) KeyMatrix[i] = 0xFF;
         for (int i = 0; i < FrameBuffer.Length; i++) FrameBuffer[i] = 0;
+        for (int i = 0; i < 32; i++) SpriteDropped[i] = false;
 
         for (int i = 0; i < 3; i++) { ToneCount[i] = 0; ToneOut[i] = false; }
         NoiseCount = 0; NoiseLfsr = 1; NoiseOut = false;
@@ -497,7 +504,6 @@ public class Msx1CoreV3
         Cycles = 0; TotalCycles = 0;
         CurrentScanline = 0; ScanlineCycles = 0;
 
-        // Conserva els breakpoints definits per l'usuari després d'un Reset
         TempBreakAddr = -1;
         SkipFirstBreak = false;
         BreakpointHit = false;
@@ -520,9 +526,7 @@ public class Msx1CoreV3
         int page = addr >> 14;
         int slot = (PortA8 >> (page * 2)) & 3;
         if (slot == 1 && CartMapper != 0 && (page == 1 || page == 2))
-        {
             return MapperBanks[(addr - 0x4000) >> 13];
-        }
         return -1;
     }
 
@@ -579,13 +583,9 @@ public class Msx1CoreV3
     public int GetStepOverTarget(int addr)
     {
         int op = PeekMem(addr);
-        // CALL nn (0xCD) o CALL cc, nn
         if (op == 0xCD || (op & 0xC7) == 0xC4) return (addr + 3) & 0xFFFF;
-        // RST 00h..38h
         if ((op & 0xC7) == 0xC7) return (addr + 1) & 0xFFFF;
-        // DJNZ e
         if (op == 0x10) return (addr + 2) & 0xFFFF;
-        // Blocs repetitius ED (LDIR, CPIR, INIR, OTIR, LDDR, CPDR, INDR, OTDR)
         if (op == 0xED)
         {
             int op2 = PeekMem((addr + 1) & 0xFFFF);
@@ -633,6 +633,351 @@ public class Msx1CoreV3
         return false;
     }
 
+    // ==================== API D'INSPECTORS MEMÒRIA I VDP (FASE 2) ====================
+    // Espais: 0=Z80 Lògic(64KB), 1=RAM Eslot 3(64KB), 2=VRAM(16KB), 3=Banc Cartutx(8KB), 4=BIOS(32KB)
+    public int GetSpaceSize(int space)
+    {
+        switch (space)
+        {
+            case 0: return 65536;
+            case 1: return 65536;
+            case 2: return 16384;
+            case 3: return 8192;
+            case 4: return 32768;
+            default: return 65536;
+        }
+    }
+
+    public int GetAvailableCartBanks()
+    {
+        if (CartMapper != 0 && CartBankCount > 0) return CartBankCount;
+        return 8; // Eslot 1 Plain: 8 blocs de 8 KB
+    }
+
+    public byte[] ReadMemoryRange(int space, int bankIndex, int startAddr, int length)
+    {
+        int maxSize = GetSpaceSize(space);
+        if (startAddr < 0) startAddr = 0;
+        if (startAddr >= maxSize) return new byte[0];
+        if (startAddr + length > maxSize) length = maxSize - startAddr;
+        byte[] result = new byte[length];
+
+        for (int i = 0; i < length; i++)
+        {
+            int a = startAddr + i;
+            switch (space)
+            {
+                case 0: result[i] = (byte)PeekMem(a); break;
+                case 1: result[i] = Slots8[3][a >> 13][a & 0x1FFF]; break;
+                case 2: result[i] = VRAM[a & 0x3FFF]; break;
+                case 3:
+                    if (CartMapper != 0 && CartBanks != null && CartBankCount > 0)
+                    {
+                        int bk = bankIndex % CartBankCount;
+                        if (bk < 0) bk = 0;
+                        result[i] = CartBanks[bk][a & 0x1FFF];
+                    }
+                    else
+                    {
+                        int blk = bankIndex & 7;
+                        result[i] = Slots8[1][blk][a & 0x1FFF];
+                    }
+                    break;
+                case 4: result[i] = Slots8[0][a >> 13][a & 0x1FFF]; break;
+            }
+        }
+        return result;
+    }
+
+    public bool PokeMemory(int space, int bankIndex, int addr, byte val)
+    {
+        int maxSize = GetSpaceSize(space);
+        if (addr < 0 || addr >= maxSize) return false;
+
+        switch (space)
+        {
+            case 0: // Z80 Lògic: escriu només si la pàgina apunta a RAM (Eslot 3)
+                {
+                    int page = addr >> 14;
+                    int slot = (PortA8 >> (page * 2)) & 3;
+                    if (slot != 3) return false;
+                    Slots8[3][addr >> 13][addr & 0x1FFF] = val;
+                    return true;
+                }
+            case 1: // RAM física Eslot 3
+                Slots8[3][addr >> 13][addr & 0x1FFF] = val;
+                return true;
+            case 2: // VRAM pura (sense alterar VdpAddr ni VdpLatch)
+                VRAM[addr & 0x3FFF] = val;
+                return true;
+            case 3: // Pegat en calent sobre banc de cartutx en memòria
+                if (CartMapper != 0 && CartBanks != null && CartBankCount > 0)
+                {
+                    int bk = bankIndex % CartBankCount;
+                    if (bk < 0) bk = 0;
+                    CartBanks[bk][addr & 0x1FFF] = val;
+                    return true;
+                }
+                else
+                {
+                    Slots8[1][bankIndex & 7][addr & 0x1FFF] = val;
+                    return true;
+                }
+            default:
+                return false; // BIOS protegida contra escriptura
+        }
+    }
+
+    public int GetVdpMode()
+    {
+        if ((VdpRegs[1] & 0x10) != 0) return 0; // SCREEN 0
+        if ((VdpRegs[1] & 0x08) != 0) return 3; // SCREEN 3
+        if ((VdpRegs[0] & 0x02) != 0) return 2; // SCREEN 2
+        return 1;                               // SCREEN 1
+    }
+
+    public int[] GetVdpTableAddresses()
+    {
+        int mode = GetVdpMode();
+        int nameTable = (VdpRegs[2] & 0x0F) << 10;
+        int colorTable = (mode == 2) ? ((VdpRegs[3] & 0x80) << 6) : (VdpRegs[3] << 6);
+        int pattTable  = (mode == 2) ? ((VdpRegs[4] & 0x04) << 11) : ((VdpRegs[4] & 0x07) << 11);
+        int sat = (VdpRegs[5] & 0x7F) << 7;
+        int spt = (VdpRegs[6] & 0x07) << 11;
+        return new int[] { nameTable, colorTable, pattTable, sat, spt };
+    }
+
+    // Retorna [rawY, topY, sx, pat, col, earlyClock, status(0=OK,1=Ocult D0,2=Overflow>4,3=Transparent)]
+    public int[] GetSpriteInfo(int idx)
+    {
+        int sat = (VdpRegs[5] & 0x7F) << 7;
+        bool hiddenD0 = false;
+        for (int i = 0; i <= idx; i++)
+        {
+            if (VRAM[(sat + i * 4) & 0x3FFF] == 0xD0) { hiddenD0 = true; break; }
+        }
+
+        int sy   = VRAM[(sat + idx * 4) & 0x3FFF];
+        int sx   = VRAM[(sat + idx * 4 + 1) & 0x3FFF];
+        int pat  = VRAM[(sat + idx * 4 + 2) & 0x3FFF];
+        int attr = VRAM[(sat + idx * 4 + 3) & 0x3FFF];
+        int ec   = (attr & 0x80) != 0 ? 1 : 0;
+        if (ec != 0) sx -= 32;
+        int col  = attr & 0x0F;
+        int topY = (sy > 208 ? sy - 256 : sy) + 1;
+
+        int status = 0;
+        if (hiddenD0) status = 1;
+        else if (SpriteDropped[idx]) status = 2;
+        else if (col == 0) status = 3;
+
+        return new int[] { sy, topY, sx, pat, col, ec, status };
+    }
+
+    public void RenderPatternTable(bool useColors)
+    {
+        int mode = GetVdpMode();
+        int bgColor = Palette[VdpRegs[7] & 0x0F];
+        int fgColor = Palette[(VdpRegs[7] >> 4) & 0x0F];
+        int pattBase = (mode == 2) ? ((VdpRegs[4] & 0x04) << 11) : ((VdpRegs[4] & 0x07) << 11);
+        int colorBase = (mode == 2) ? ((VdpRegs[3] & 0x80) << 6) : (VdpRegs[3] << 6);
+        int pattMask = ((VdpRegs[4] & 0x03) << 8) | 0xFF;
+        int colorMask = ((VdpRegs[3] & 0x7F) << 3) | 0x07;
+        int numBanks = (mode == 2) ? 3 : 1;
+
+        for (int i = 0; i < PatternBuffer.Length; i++) PatternBuffer[i] = 0x181A20;
+
+        for (int bank = 0; bank < numBanks; bank++)
+        {
+            for (int tile = 0; tile < 256; tile++)
+            {
+                int col = tile & 31;
+                int row = (bank * 8) + (tile >> 5);
+                int fullIdx = (bank << 8) | tile;
+
+                for (int fy = 0; fy < 8; fy++)
+                {
+                    int pAddr = (mode == 2)
+                        ? ((pattBase + (fullIdx & pattMask) * 8 + fy) & 0x3FFF)
+                        : ((pattBase + tile * 8 + fy) & 0x3FFF);
+                    int bits = VRAM[pAddr];
+
+                    int c1 = 0xE6EDF3;
+                    int c0 = 0x1E222A;
+                    if (useColors)
+                    {
+                        if (mode == 0) { c1 = fgColor; c0 = bgColor; }
+                        else if (mode == 2)
+                        {
+                            int cb = VRAM[(colorBase + (fullIdx & colorMask) * 8 + fy) & 0x3FFF];
+                            int fi = (cb >> 4) & 0x0F; int bi = cb & 0x0F;
+                            c1 = (fi == 0) ? bgColor : Palette[fi];
+                            c0 = (bi == 0) ? bgColor : Palette[bi];
+                        }
+                        else if (mode == 1)
+                        {
+                            int cb = VRAM[(colorBase + (tile >> 3)) & 0x3FFF];
+                            int fi = (cb >> 4) & 0x0F; int bi = cb & 0x0F;
+                            c1 = (fi == 0) ? bgColor : Palette[fi];
+                            c0 = (bi == 0) ? bgColor : Palette[bi];
+                        }
+                    }
+
+                    int dstOff = (row * 8 + fy) * 256 + (col * 8);
+                    for (int px = 0; px < 8; px++)
+                    {
+                        PatternBuffer[dstOff + px] = ((bits & (0x80 >> px)) != 0) ? c1 : c0;
+                    }
+                }
+            }
+        }
+    }
+
+    public void RenderNameTableView()
+    {
+        int bgColor = Palette[VdpRegs[7] & 0x0F];
+        int fgColor = Palette[(VdpRegs[7] >> 4) & 0x0F];
+        int nameTable = (VdpRegs[2] & 0x0F) << 10;
+        int mode = GetVdpMode();
+
+        for (int y = 0; y < 192; y++)
+        {
+            int rowOff = y * 256;
+            int tileRow = y >> 3;
+            int fineY = y & 7;
+
+            if (mode == 0)
+            {
+                int pattTable = (VdpRegs[4] & 0x07) << 11;
+                for (int x = 0; x < 8; x++) NameTableBuffer[rowOff + x] = bgColor;
+                for (int col = 0; col < 40; col++)
+                {
+                    int ch = VRAM[(nameTable + tileRow * 40 + col) & 0x3FFF];
+                    int bits = VRAM[(pattTable + ch * 8 + fineY) & 0x3FFF];
+                    int pxBase = rowOff + 8 + col * 6;
+                    for (int px = 0; px < 6; px++)
+                        NameTableBuffer[pxBase + px] = ((bits & (0x80 >> px)) != 0) ? fgColor : bgColor;
+                }
+                for (int x = 248; x < 256; x++) NameTableBuffer[rowOff + x] = bgColor;
+            }
+            else if (mode == 3)
+            {
+                int pattTable = (VdpRegs[4] & 0x07) << 11;
+                int subRow = (y >> 2) & 7;
+                for (int col = 0; col < 32; col++)
+                {
+                    int ch = VRAM[(nameTable + tileRow * 32 + col) & 0x3FFF];
+                    int colByte = VRAM[(pattTable + ch * 8 + subRow) & 0x3FFF];
+                    int cL = (colByte >> 4) & 0x0F; int cR = colByte & 0x0F;
+                    int rgbL = (cL == 0) ? bgColor : Palette[cL];
+                    int rgbR = (cR == 0) ? bgColor : Palette[cR];
+                    int pxBase = rowOff + col * 8;
+                    for (int i = 0; i < 4; i++) NameTableBuffer[pxBase + i] = rgbL;
+                    for (int i = 4; i < 8; i++) NameTableBuffer[pxBase + i] = rgbR;
+                }
+            }
+            else if (mode == 2)
+            {
+                int bank = (y >> 6) & 3;
+                int pattBase = (VdpRegs[4] & 0x04) << 11;
+                int colorBase = (VdpRegs[3] & 0x80) << 6;
+                int pattMask = ((VdpRegs[4] & 0x03) << 8) | 0xFF;
+                int colorMask = ((VdpRegs[3] & 0x7F) << 3) | 0x07;
+                for (int col = 0; col < 32; col++)
+                {
+                    int ch = VRAM[(nameTable + tileRow * 32 + col) & 0x3FFF];
+                    int fullIdx = (bank << 8) | ch;
+                    int bits = VRAM[(pattBase + (fullIdx & pattMask) * 8 + fineY) & 0x3FFF];
+                    int colByte = VRAM[(colorBase + (fullIdx & colorMask) * 8 + fineY) & 0x3FFF];
+                    int fi = (colByte >> 4) & 0x0F; int bi = colByte & 0x0F;
+                    int c1 = (fi == 0) ? bgColor : Palette[fi];
+                    int c0 = (bi == 0) ? bgColor : Palette[bi];
+                    int pxBase = rowOff + col * 8;
+                    for (int px = 0; px < 8; px++)
+                        NameTableBuffer[pxBase + px] = ((bits & (0x80 >> px)) != 0) ? c1 : c0;
+                }
+            }
+            else
+            {
+                int colorTable = VdpRegs[3] << 6;
+                int pattTable = (VdpRegs[4] & 0x07) << 11;
+                for (int col = 0; col < 32; col++)
+                {
+                    int ch = VRAM[(nameTable + tileRow * 32 + col) & 0x3FFF];
+                    int bits = VRAM[(pattTable + ch * 8 + fineY) & 0x3FFF];
+                    int colByte = VRAM[(colorTable + (ch >> 3)) & 0x3FFF];
+                    int fi = (colByte >> 4) & 0x0F; int bi = colByte & 0x0F;
+                    int c1 = (fi == 0) ? bgColor : Palette[fi];
+                    int c0 = (bi == 0) ? bgColor : Palette[bi];
+                    int pxBase = rowOff + col * 8;
+                    for (int px = 0; px < 8; px++)
+                        NameTableBuffer[pxBase + px] = ((bits & (0x80 >> px)) != 0) ? c1 : c0;
+                }
+            }
+        }
+    }
+
+    public void RenderSpritesPreview()
+    {
+        int sat = (VdpRegs[5] & 0x7F) << 7;
+        int spt = (VdpRegs[6] & 0x07) << 11;
+        bool size16 = (VdpRegs[1] & 0x02) != 0;
+        int dim = size16 ? 16 : 8;
+        int pad = size16 ? 0 : 4;
+
+        // Fons d'escaquer 128x64 (8x4 cel·les de 16x16)
+        for (int y = 0; y < 64; y++)
+        {
+            for (int x = 0; x < 128; x++)
+            {
+                bool checker = (((x >> 2) + (y >> 2)) & 1) == 0;
+                SpriteAtlasBuffer[y * 128 + x] = checker ? 0x1D2129 : 0x262C36;
+            }
+        }
+
+        bool d0Hit = false;
+        for (int i = 0; i < 32; i++)
+        {
+            int sy = VRAM[(sat + i * 4) & 0x3FFF];
+            if (sy == 0xD0) d0Hit = true;
+            int pat = VRAM[(sat + i * 4 + 2) & 0x3FFF];
+            int attr = VRAM[(sat + i * 4 + 3) & 0x3FFF];
+            int colIdx = attr & 0x0F;
+            int rgb = (colIdx == 0) ? 0x6E3B6E : Palette[colIdx];
+            if (d0Hit) rgb = 0x555B66;
+            if (size16) pat &= 0xFC;
+
+            int cellX = (i & 7) * 16;
+            int cellY = (i >> 3) * 16;
+
+            // Vora vermella si l'sprite s'ha perdut per límit de 4 per línia
+            if (!d0Hit && SpriteDropped[i])
+            {
+                for (int k = 0; k < 16; k++)
+                {
+                    SpriteAtlasBuffer[cellY * 128 + cellX + k] = 0xD93838;
+                    SpriteAtlasBuffer[(cellY + 15) * 128 + cellX + k] = 0xD93838;
+                    SpriteAtlasBuffer[(cellY + k) * 128 + cellX] = 0xD93838;
+                    SpriteAtlasBuffer[(cellY + k) * 128 + cellX + 15] = 0xD93838;
+                }
+            }
+
+            for (int ly = 0; ly < dim; ly++)
+            {
+                for (int lx = 0; lx < dim; lx++)
+                {
+                    int byteOff = (lx < 8) ? (pat * 8 + ly) : ((pat + 2) * 8 + ly);
+                    int b = VRAM[(spt + byteOff) & 0x3FFF];
+                    if ((b & (0x80 >> (lx & 7))) != 0)
+                    {
+                        SpriteAtlasBuffer[(cellY + pad + ly) * 128 + (cellX + pad + lx)] = rgb;
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== CÀRREGA DE BIOS I CARTUTXOS ====================
     public void LoadBios(byte[] data)
     {
         for (int b = 0; b < 4; b++) FillBytes(Slots8[0][b], 0xFF);
@@ -1080,9 +1425,14 @@ public class Msx1CoreV3
         }
     }
 
-    // ==================== VDP TMS9918A (SCANLINES + SPRITES) ====================
+    // ==================== VDP TMS9918A (SCANLINES + SPRITES + TRACKING) ====================
     private void RenderScanline(int y)
     {
+        if (y == 0)
+        {
+            for (int i = 0; i < 32; i++) SpriteDropped[i] = false;
+        }
+
         int bgColor = Palette[VdpRegs[7] & 0x0F];
         int fgColor = Palette[(VdpRegs[7] >> 4) & 0x0F];
         int rowOff = y * 256;
@@ -1196,6 +1546,15 @@ public class Msx1CoreV3
             if (visibleCount > 4)
             {
                 if ((VdpStatus & 0x40) == 0) VdpStatus = (VdpStatus & 0xE0) | 0x40 | i;
+                SpriteDropped[i] = true;
+                for (int j = i + 1; j < 32; j++)
+                {
+                    int sy2 = VRAM[(sat + j * 4) & 0x3FFF];
+                    if (sy2 == 0xD0) break;
+                    int topY2 = (sy2 > 208 ? sy2 - 256 : sy2) + 1;
+                    int dy2 = y - topY2;
+                    if (dy2 >= 0 && dy2 < drawDim) SpriteDropped[j] = true;
+                }
                 break;
             }
 
@@ -1724,7 +2083,6 @@ public class Msx1CoreV3
         BreakpointHit = false;
         TempBreakHit = false;
 
-        // Camí ràpid (zero penalització quan no hi ha breakpoints ni Step Over)
         if (!DebugEnabled && TempBreakAddr < 0)
         {
             int lines = 0;
@@ -1735,7 +2093,6 @@ public class Msx1CoreV3
             return false;
         }
 
-        // Camí de depuració amb comprovació O(1) de breakpoints
         int dbgLines = 0;
         while (dbgLines < 262)
         {
@@ -1758,15 +2115,14 @@ public class Msx1CoreV3
 }
 '@
 
-if (-not ("Msx1CoreV3" -as [type])) {
+if (-not ("Msx1CoreV4" -as [type])) {
     Add-Type -TypeDefinition $csCode -Language CSharp
 }
-
 # ============================================================================
 # 2. GESTIÓ DE BIOS, DETECCIÓ DE MAPPERS, ÀUDIO I ESTAT EN POWERSHELL
 # ============================================================================
-$script:Emu             = New-Object Msx1CoreV3
-$script:Audio           = New-Object WaveOutPlayerV3([Msx1CoreV3]::SampleRate)
+$script:Emu             = New-Object Msx1CoreV4
+$script:Audio           = New-Object WaveOutPlayerV4([Msx1CoreV4]::SampleRate)
 $script:Paused          = $false
 $script:BiosLoaded      = "Cap"
 $script:RomLoaded       = "Cap"
@@ -1777,6 +2133,10 @@ $script:MapperNames     = @{ 0 = "Plain"; 1 = "Konami"; 2 = "Konami SCC"; 3 = "A
 $script:LastPauseCycles = 0L
 $script:LastCycleDelta  = 0L
 $script:DebugStatusText = "EXECUCIÓ"
+$script:HexSpace        = 0
+$script:HexBank         = 0
+$script:HexBaseAddr     = 0xC000
+$script:VdpUseColors    = $true
 $scriptDir              = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 
 if (-not $script:Audio.IsOpen) {
@@ -2146,127 +2506,142 @@ $script:KeyMap = @{
 }
 
 # ============================================================================
-# 5. FINESTRA PRINCIPAL WINFORMS I MENÚ DESENVOLUPADOR
+# 5. ESTILS COMUNS I UTILITATS GRÀFIQUES (BLIT + CONTROLS FOSCOS)
 # ============================================================================
-$form = New-Object System.Windows.Forms.Form
-$form.Text = "MSX1 PowerShell Emulator"
-$form.ClientSize = New-Object System.Drawing.Size(512, 408)
-$form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
-$form.MaximizeBox = $false
-$form.KeyPreview = $true
-$form.AllowDrop = $true
+$script:DbgBg     = [System.Drawing.Color]::FromArgb(24, 26, 32)
+$script:DbgPanel  = [System.Drawing.Color]::FromArgb(34, 38, 46)
+$script:DbgText   = [System.Drawing.Color]::FromArgb(230, 234, 240)
+$script:DbgMuted  = [System.Drawing.Color]::FromArgb(150, 165, 190)
+$script:DbgBorder = [System.Drawing.Color]::FromArgb(70, 76, 90)
+$script:FontMono  = New-Object System.Drawing.Font("Consolas", 9.5)
+$script:FontMonoS = New-Object System.Drawing.Font("Consolas", 8.8)
+$script:FontUi    = New-Object System.Drawing.Font("Segoe UI", 9.0)
 
-$menu = New-Object System.Windows.Forms.MenuStrip
+function New-DevButton([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H = 26) {
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = $Text
+    $btn.Location = New-Object System.Drawing.Point($X, $Y)
+    $btn.Size = New-Object System.Drawing.Size($W, $H)
+    $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $btn.BackColor = $script:DbgPanel
+    $btn.ForeColor = $script:DbgText
+    $btn.FlatAppearance.BorderColor = $script:DbgBorder
+    $btn.Font = $script:FontUi
+    return $btn
+}
 
-$mFile = New-Object System.Windows.Forms.ToolStripMenuItem("Fitxer")
-$miBios = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar BIOS...")
-$miCart = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar Cartutx ROM...")
+function Blit-IntBuffer([System.Drawing.Bitmap]$Bmp, [int[]]$Src, [int]$W, [int]$H) {
+    $r = New-Object System.Drawing.Rectangle(0, 0, $W, $H)
+    $bmpData = $Bmp.LockBits($r, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $Bmp.PixelFormat)
+    [System.Runtime.InteropServices.Marshal]::Copy($Src, 0, $bmpData.Scan0, $Src.Length)
+    $Bmp.UnlockBits($bmpData)
+}
+
+function Parse-HexInt([string]$Text, [ref]$OutVal) {
+    $clean = $Text.Trim() -replace '^(?i)(0x|\$)', '' -replace '(?i)h$', ''
+    return [int]::TryParse($clean, [System.Globalization.NumberStyles]::HexNumber, $null, $OutVal)
+}
+
+# ============================================================================
+# 6. FINESTRA PRINCIPAL WINFORMS I MENÚS
+# ============================================================================
+$script:Form = New-Object System.Windows.Forms.Form
+$script:Form.Text = "MSX1 PowerShell Emulator"
+$script:Form.ClientSize = New-Object System.Drawing.Size(512, 408)
+$script:Form.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedSingle
+$script:Form.MaximizeBox = $false
+$script:Form.KeyPreview = $true
+$script:Form.AllowDrop = $true
+
+$script:Menu = New-Object System.Windows.Forms.MenuStrip
+
+$mFile   = New-Object System.Windows.Forms.ToolStripMenuItem("Fitxer")
+$miBios  = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar BIOS...")
+$miCart  = New-Object System.Windows.Forms.ToolStripMenuItem("Carregar Cartutx ROM...")
 $miEject = New-Object System.Windows.Forms.ToolStripMenuItem("Expulsar Cartutx")
-$miExit = New-Object System.Windows.Forms.ToolStripMenuItem("Sortir")
+$miExit  = New-Object System.Windows.Forms.ToolStripMenuItem("Sortir")
 [void]$mFile.DropDownItems.AddRange(@($miBios, $miCart, $miEject, $miExit))
 
-$mMach = New-Object System.Windows.Forms.ToolStripMenuItem("Màquina")
+$mMach   = New-Object System.Windows.Forms.ToolStripMenuItem("Màquina")
 $miReset = New-Object System.Windows.Forms.ToolStripMenuItem("Reset")
 $miPause = New-Object System.Windows.Forms.ToolStripMenuItem("Pausa / Continua")
-$mi2x = New-Object System.Windows.Forms.ToolStripMenuItem("Escala 2x (512x384)")
-$mi3x = New-Object System.Windows.Forms.ToolStripMenuItem("Escala 3x (768x576)")
-$miDump = New-Object System.Windows.Forms.ToolStripMenuItem("Bolcar estat CPU/Mapper/Joy a consola")
+$mi2x    = New-Object System.Windows.Forms.ToolStripMenuItem("Escala 2x (512x384)")
+$mi3x    = New-Object System.Windows.Forms.ToolStripMenuItem("Escala 3x (768x576)")
+$miDump  = New-Object System.Windows.Forms.ToolStripMenuItem("Bolcar estat CPU/Mapper/Joy a consola")
 [void]$mMach.DropDownItems.AddRange(@($miReset, $miPause, $mi2x, $mi3x, $miDump))
 
-$mMapper = New-Object System.Windows.Forms.ToolStripMenuItem("Mapper")
-$miMapAuto = New-Object System.Windows.Forms.ToolStripMenuItem("Automàtic (Recomanat)")
+$mMapper      = New-Object System.Windows.Forms.ToolStripMenuItem("Mapper")
+$miMapAuto    = New-Object System.Windows.Forms.ToolStripMenuItem("Automàtic (Recomanat)")
 $miMapAuto.Checked = $true
-$miMapPlain = New-Object System.Windows.Forms.ToolStripMenuItem("Plain (sense mapper)")
-$miMapKonami = New-Object System.Windows.Forms.ToolStripMenuItem("Konami (8 KB)")
-$miMapScc = New-Object System.Windows.Forms.ToolStripMenuItem("Konami SCC (8 KB + Àudio SCC)")
-$miMapAscii8 = New-Object System.Windows.Forms.ToolStripMenuItem("ASCII8 (8 KB)")
+$miMapPlain   = New-Object System.Windows.Forms.ToolStripMenuItem("Plain (sense mapper)")
+$miMapKonami  = New-Object System.Windows.Forms.ToolStripMenuItem("Konami (8 KB)")
+$miMapScc     = New-Object System.Windows.Forms.ToolStripMenuItem("Konami SCC (8 KB + Àudio SCC)")
+$miMapAscii8  = New-Object System.Windows.Forms.ToolStripMenuItem("ASCII8 (8 KB)")
 $miMapAscii16 = New-Object System.Windows.Forms.ToolStripMenuItem("ASCII16 (16 KB)")
-$mapperMenuItems = @($miMapAuto, $miMapPlain, $miMapKonami, $miMapScc, $miMapAscii8, $miMapAscii16)
-[void]$mMapper.DropDownItems.AddRange($mapperMenuItems)
+$script:MapperMenuItems = @($miMapAuto, $miMapPlain, $miMapKonami, $miMapScc, $miMapAscii8, $miMapAscii16)
+[void]$mMapper.DropDownItems.AddRange($script:MapperMenuItems)
 
-$mAudio = New-Object System.Windows.Forms.ToolStripMenuItem("Àudio")
-$miMute = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (Mute)")
+$mAudio   = New-Object System.Windows.Forms.ToolStripMenuItem("Àudio")
+$miMute   = New-Object System.Windows.Forms.ToolStripMenuItem("Silenciar (Mute)")
 $miMute.CheckOnClick = $true
-$miVol25 = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 25%")
-$miVol50 = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 50%")
-$miVol75 = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 75% (Per defecte)")
+$miVol25  = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 25%")
+$miVol50  = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 50%")
+$miVol75  = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 75% (Per defecte)")
 $miVol100 = New-Object System.Windows.Forms.ToolStripMenuItem("Volum 100%")
 [void]$mAudio.DropDownItems.AddRange(@($miMute, $miVol25, $miVol50, $miVol75, $miVol100))
 
-$mDev = New-Object System.Windows.Forms.ToolStripMenuItem("Desenvolupador")
+$mDev       = New-Object System.Windows.Forms.ToolStripMenuItem("Desenvolupador")
 $miDevOpen  = New-Object System.Windows.Forms.ToolStripMenuItem("Depurador Z80 (F8)")
+$miDevHex   = New-Object System.Windows.Forms.ToolStripMenuItem("Visor Hexadecimal / Poke (F6)")
+$miDevVdp   = New-Object System.Windows.Forms.ToolStripMenuItem("Inspector Visual VDP TMS9918A (F7)")
+$miDevSep   = New-Object System.Windows.Forms.ToolStripSeparator
 $miDevCont  = New-Object System.Windows.Forms.ToolStripMenuItem("Pausa / Continua (F5)")
 $miDevInto  = New-Object System.Windows.Forms.ToolStripMenuItem("Pas d'instrucció - Step Into (F11)")
 $miDevOver  = New-Object System.Windows.Forms.ToolStripMenuItem("Saltar subrutina - Step Over (F10)")
 $miDevFrame = New-Object System.Windows.Forms.ToolStripMenuItem("Avançar 1 fotograma - Step Frame (F12)")
 $miDevBpPc  = New-Object System.Windows.Forms.ToolStripMenuItem("Alternar Breakpoint a PC (F9)")
-[void]$mDev.DropDownItems.AddRange(@($miDevOpen, $miDevCont, $miDevInto, $miDevOver, $miDevFrame, $miDevBpPc))
+[void]$mDev.DropDownItems.AddRange(@($miDevOpen, $miDevHex, $miDevVdp, $miDevSep, $miDevCont, $miDevInto, $miDevOver, $miDevFrame, $miDevBpPc))
 
-[void]$menu.Items.AddRange(@($mFile, $mMach, $mMapper, $mAudio, $mDev))
-$form.MainMenuStrip = $menu
-$form.Controls.Add($menu)
+[void]$script:Menu.Items.AddRange(@($mFile, $mMach, $mMapper, $mAudio, $mDev))
+$script:Form.MainMenuStrip = $script:Menu
+$script:Form.Controls.Add($script:Menu)
 
-$pictureBox = New-Object System.Windows.Forms.PictureBox
-$pictureBox.Location = New-Object System.Drawing.Point(0, $menu.Height)
-$pictureBox.Size = New-Object System.Drawing.Size(512, 384)
-$form.Controls.Add($pictureBox)
+$script:PictureBox = New-Object System.Windows.Forms.PictureBox
+$script:PictureBox.Location = New-Object System.Drawing.Point(0, $script:Menu.Height)
+$script:PictureBox.Size = New-Object System.Drawing.Size(512, 384)
+$script:Form.Controls.Add($script:PictureBox)
 
-$bitmap = New-Object System.Drawing.Bitmap(256, 192, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
-$rect = New-Object System.Drawing.Rectangle(0, 0, 256, 192)
+$script:Bitmap = New-Object System.Drawing.Bitmap(256, 192, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
 
-$pictureBox.Add_Paint({
+$script:PictureBox.Add_Paint({
     param($s, $e)
     $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
     $e.Graphics.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
-    $e.Graphics.DrawImage($bitmap, $pictureBox.ClientRectangle)
+    $e.Graphics.DrawImage($script:Bitmap, $script:PictureBox.ClientRectangle)
 })
 
 function Blit-Screen {
-    $bmpData = $bitmap.LockBits($rect, [System.Drawing.Imaging.ImageLockMode]::WriteOnly, $bitmap.PixelFormat)
-    [System.Runtime.InteropServices.Marshal]::Copy($script:Emu.FrameBuffer, 0, $bmpData.Scan0, $script:Emu.FrameBuffer.Length)
-    $bitmap.UnlockBits($bmpData)
-    $pictureBox.Invalidate()
+    Blit-IntBuffer $script:Bitmap $script:Emu.FrameBuffer 256 192
+    $script:PictureBox.Invalidate()
 }
 
 # ============================================================================
-# 6. FINESTRA NO MODAL DEL DEPURADOR Z80 (FASE 1)
+# 7. FINESTRA NO MODAL: DEPURADOR Z80 (FASE 1)
 # ============================================================================
-$dbgBg     = [System.Drawing.Color]::FromArgb(24, 26, 32)
-$dbgPanel  = [System.Drawing.Color]::FromArgb(34, 38, 46)
-$dbgText   = [System.Drawing.Color]::FromArgb(230, 234, 240)
-$dbgAccent = [System.Drawing.Color]::FromArgb(84, 85, 237)
-$fontMono  = New-Object System.Drawing.Font("Consolas", 9.5)
-$fontMonoS = New-Object System.Drawing.Font("Consolas", 8.8)
-$fontUi    = New-Object System.Drawing.Font("Segoe UI", 9.0)
-
 $script:DebugForm = New-Object System.Windows.Forms.Form
 $script:DebugForm.Text = "Depurador Z80 — MSX1 PowerShell"
 $script:DebugForm.ClientSize = New-Object System.Drawing.Size(790, 560)
 $script:DebugForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
-$script:DebugForm.BackColor = $dbgBg
-$script:DebugForm.ForeColor = $dbgText
+$script:DebugForm.BackColor = $script:DbgBg
+$script:DebugForm.ForeColor = $script:DbgText
 $script:DebugForm.KeyPreview = $true
 
-function New-DbgButton([string]$Text, [int]$X, [int]$Y, [int]$W) {
-    $btn = New-Object System.Windows.Forms.Button
-    $btn.Text = $Text
-    $btn.Location = New-Object System.Drawing.Point($X, $Y)
-    $btn.Size = New-Object System.Drawing.Size($W, 28)
-    $btn.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
-    $btn.BackColor = $dbgPanel
-    $btn.ForeColor = $dbgText
-    $btn.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(70, 76, 90)
-    $btn.Font = $fontUi
-    return $btn
-}
-
-# Barra d'execució superior
-$btnDbgRun   = New-DbgButton "Continua (F5)" 10 10 105
-$btnDbgPause = New-DbgButton "Pausa"         120 10 62
-$btnDbgInto  = New-DbgButton "Into (F11)"    187 10 85
-$btnDbgOver  = New-DbgButton "Over (F10)"    277 10 85
-$btnDbgFrame = New-DbgButton "Frame (F12)"   367 10 92
-$btnDbgReset = New-DbgButton "Reset"         464 10 60
+$btnDbgRun   = New-DevButton "Continua (F5)" 10 10 105 28
+$btnDbgPause = New-DevButton "Pausa"         120 10 62 28
+$btnDbgInto  = New-DevButton "Into (F11)"    187 10 85 28
+$btnDbgOver  = New-DevButton "Over (F10)"    277 10 85 28
+$btnDbgFrame = New-DevButton "Frame (F12)"   367 10 92 28
+$btnDbgReset = New-DevButton "Reset"         464 10 60 28
 
 $script:LblDbgStatus = New-Object System.Windows.Forms.Label
 $script:LblDbgStatus.Location = New-Object System.Drawing.Point(535, 14)
@@ -2276,78 +2651,71 @@ $script:LblDbgStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleRight
 $script:LblDbgStatus.Text = "EXECUCIÓ"
 $script:LblDbgStatus.ForeColor = [System.Drawing.Color]::LightGreen
 
-$script:DebugForm.Controls.AddRange(@($btnDbgRun, $btnDbgPause, $btnDbgInto, $btnDbgOver, $btnDbgFrame, $btnDbgReset, $script:LblDbgStatus))
-
-# Columna esquerra: Desensamblador Z80
 $lblDisTitle = New-Object System.Windows.Forms.Label
 $lblDisTitle.Text = "Desensamblador Z80 (doble clic o F9 = alternar Breakpoint)"
 $lblDisTitle.Location = New-Object System.Drawing.Point(10, 48)
 $lblDisTitle.Size = New-Object System.Drawing.Size(460, 18)
-$lblDisTitle.Font = $fontUi
-$lblDisTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+$lblDisTitle.Font = $script:FontUi
+$lblDisTitle.ForeColor = $script:DbgMuted
 
 $script:LstDisasm = New-Object System.Windows.Forms.ListBox
 $script:LstDisasm.Location = New-Object System.Drawing.Point(10, 68)
 $script:LstDisasm.Size = New-Object System.Drawing.Size(460, 326)
-$script:LstDisasm.Font = $fontMono
-$script:LstDisasm.BackColor = $dbgPanel
-$script:LstDisasm.ForeColor = $dbgText
+$script:LstDisasm.Font = $script:FontMono
+$script:LstDisasm.BackColor = $script:DbgPanel
+$script:LstDisasm.ForeColor = $script:DbgText
 $script:LstDisasm.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LstDisasm.IntegralHeight = $false
 
-# Columna esquerra inferior: Gestió de Breakpoints
 $lblBpTitle = New-Object System.Windows.Forms.Label
 $lblBpTitle.Text = "Breakpoints (Adreça Hex + Banc opcional: -1 = qualsevol banc)"
 $lblBpTitle.Location = New-Object System.Drawing.Point(10, 404)
 $lblBpTitle.Size = New-Object System.Drawing.Size(460, 18)
-$lblBpTitle.Font = $fontUi
-$lblBpTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+$lblBpTitle.Font = $script:FontUi
+$lblBpTitle.ForeColor = $script:DbgMuted
 
-$txtBpAddr = New-Object System.Windows.Forms.TextBox
-$txtBpAddr.Location = New-Object System.Drawing.Point(10, 426)
-$txtBpAddr.Size = New-Object System.Drawing.Size(76, 24)
-$txtBpAddr.Font = $fontMono
-$txtBpAddr.BackColor = $dbgPanel
-$txtBpAddr.ForeColor = $dbgText
-$txtBpAddr.Text = "4000"
+$script:TxtBpAddr = New-Object System.Windows.Forms.TextBox
+$script:TxtBpAddr.Location = New-Object System.Drawing.Point(10, 426)
+$script:TxtBpAddr.Size = New-Object System.Drawing.Size(76, 24)
+$script:TxtBpAddr.Font = $script:FontMono
+$script:TxtBpAddr.BackColor = $script:DbgPanel
+$script:TxtBpAddr.ForeColor = $script:DbgText
+$script:TxtBpAddr.Text = "4000"
 
-$txtBpBank = New-Object System.Windows.Forms.TextBox
-$txtBpBank.Location = New-Object System.Drawing.Point(92, 426)
-$txtBpBank.Size = New-Object System.Drawing.Size(42, 24)
-$txtBpBank.Font = $fontMono
-$txtBpBank.BackColor = $dbgPanel
-$txtBpBank.ForeColor = $dbgText
-$txtBpBank.Text = "-1"
+$script:TxtBpBank = New-Object System.Windows.Forms.TextBox
+$script:TxtBpBank.Location = New-Object System.Drawing.Point(92, 426)
+$script:TxtBpBank.Size = New-Object System.Drawing.Size(42, 24)
+$script:TxtBpBank.Font = $script:FontMono
+$script:TxtBpBank.BackColor = $script:DbgPanel
+$script:TxtBpBank.ForeColor = $script:DbgText
+$script:TxtBpBank.Text = "-1"
 
-$btnBpAdd   = New-DbgButton "+ Afegir" 142 424 76
-$btnBpDel   = New-DbgButton "Treure"   224 424 70
-$btnBpClear = New-DbgButton "Netejar"  300 424 74
+$btnBpAdd   = New-DevButton "+ Afegir" 142 424 76 28
+$btnBpDel   = New-DevButton "Treure"   224 424 70 28
+$btnBpClear = New-DevButton "Netejar"  300 424 74 28
 
 $script:LstBp = New-Object System.Windows.Forms.ListBox
 $script:LstBp.Location = New-Object System.Drawing.Point(10, 456)
 $script:LstBp.Size = New-Object System.Drawing.Size(460, 94)
-$script:LstBp.Font = $fontMonoS
-$script:LstBp.BackColor = $dbgPanel
+$script:LstBp.Font = $script:FontMonoS
+$script:LstBp.BackColor = $script:DbgPanel
 $script:LstBp.ForeColor = [System.Drawing.Color]::FromArgb(255, 190, 120)
 $script:LstBp.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LstBp.IntegralHeight = $false
 
-$script:DebugForm.Controls.AddRange(@($lblDisTitle, $script:LstDisasm, $lblBpTitle, $txtBpAddr, $txtBpBank, $btnBpAdd, $btnBpDel, $btnBpClear, $script:LstBp))
-
-# Columna dreta: Registres, MMU/VDP/Cicles i Pila (SP)
 $lblRegsTitle = New-Object System.Windows.Forms.Label
 $lblRegsTitle.Text = "Registres CPU Z80A i Flags"
 $lblRegsTitle.Location = New-Object System.Drawing.Point(482, 48)
 $lblRegsTitle.Size = New-Object System.Drawing.Size(298, 18)
-$lblRegsTitle.Font = $fontUi
-$lblRegsTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+$lblRegsTitle.Font = $script:FontUi
+$lblRegsTitle.ForeColor = $script:DbgMuted
 
 $script:LblRegs = New-Object System.Windows.Forms.Label
 $script:LblRegs.Location = New-Object System.Drawing.Point(482, 68)
 $script:LblRegs.Size = New-Object System.Drawing.Size(298, 182)
-$script:LblRegs.Font = $fontMonoS
-$script:LblRegs.BackColor = $dbgPanel
-$script:LblRegs.ForeColor = $dbgText
+$script:LblRegs.Font = $script:FontMonoS
+$script:LblRegs.BackColor = $script:DbgPanel
+$script:LblRegs.ForeColor = $script:DbgText
 $script:LblRegs.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LblRegs.Padding = New-Object System.Windows.Forms.Padding(8, 6, 6, 6)
 
@@ -2355,14 +2723,14 @@ $lblSysTitle = New-Object System.Windows.Forms.Label
 $lblSysTitle.Text = "MMU (Eslots), Mapper i Cicles"
 $lblSysTitle.Location = New-Object System.Drawing.Point(482, 258)
 $lblSysTitle.Size = New-Object System.Drawing.Size(298, 18)
-$lblSysTitle.Font = $fontUi
-$lblSysTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+$lblSysTitle.Font = $script:FontUi
+$lblSysTitle.ForeColor = $script:DbgMuted
 
 $script:LblSys = New-Object System.Windows.Forms.Label
 $script:LblSys.Location = New-Object System.Drawing.Point(482, 278)
 $script:LblSys.Size = New-Object System.Drawing.Size(298, 116)
-$script:LblSys.Font = $fontMonoS
-$script:LblSys.BackColor = $dbgPanel
+$script:LblSys.Font = $script:FontMonoS
+$script:LblSys.BackColor = $script:DbgPanel
 $script:LblSys.ForeColor = [System.Drawing.Color]::FromArgb(145, 225, 255)
 $script:LblSys.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LblSys.Padding = New-Object System.Windows.Forms.Padding(8, 6, 6, 6)
@@ -2371,22 +2739,326 @@ $lblStackTitle = New-Object System.Windows.Forms.Label
 $lblStackTitle.Text = "Pila (Stack - SP)"
 $lblStackTitle.Location = New-Object System.Drawing.Point(482, 404)
 $lblStackTitle.Size = New-Object System.Drawing.Size(298, 18)
-$lblStackTitle.Font = $fontUi
-$lblStackTitle.ForeColor = [System.Drawing.Color]::FromArgb(150, 165, 190)
+$lblStackTitle.Font = $script:FontUi
+$lblStackTitle.ForeColor = $script:DbgMuted
 
 $script:LstStack = New-Object System.Windows.Forms.ListBox
 $script:LstStack.Location = New-Object System.Drawing.Point(482, 424)
 $script:LstStack.Size = New-Object System.Drawing.Size(298, 126)
-$script:LstStack.Font = $fontMonoS
-$script:LstStack.BackColor = $dbgPanel
-$script:LstStack.ForeColor = $dbgText
+$script:LstStack.Font = $script:FontMonoS
+$script:LstStack.BackColor = $script:DbgPanel
+$script:LstStack.ForeColor = $script:DbgText
 $script:LstStack.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
 $script:LstStack.IntegralHeight = $false
 
-$script:DebugForm.Controls.AddRange(@($lblRegsTitle, $script:LblRegs, $lblSysTitle, $script:LblSys, $lblStackTitle, $script:LstStack))
+$script:DebugForm.Controls.AddRange(@(
+    $btnDbgRun, $btnDbgPause, $btnDbgInto, $btnDbgOver, $btnDbgFrame, $btnDbgReset, $script:LblDbgStatus,
+    $lblDisTitle, $script:LstDisasm, $lblBpTitle, $script:TxtBpAddr, $script:TxtBpBank, $btnBpAdd, $btnBpDel, $btnBpClear, $script:LstBp,
+    $lblRegsTitle, $script:LblRegs, $lblSysTitle, $script:LblSys, $lblStackTitle, $script:LstStack
+))
 
 # ============================================================================
-# 7. ACCIONS I REFRESC DEL DEPURADOR Z80
+# 8. FINESTRA NO MODAL: VISOR HEXADECIMAL AMB POKE EN CALENT (FASE 2)
+# ============================================================================
+$script:HexForm = New-Object System.Windows.Forms.Form
+$script:HexForm.Text = "Visor Hexadecimal & MMU — MSX1 PowerShell (F6)"
+$script:HexForm.ClientSize = New-Object System.Drawing.Size(735, 488)
+$script:HexForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+$script:HexForm.BackColor = $script:DbgBg
+$script:HexForm.ForeColor = $script:DbgText
+$script:HexForm.KeyPreview = $true
+
+# Barra superior d'eslots i mapper (MMU en temps real)
+$script:LblHexMmu = New-Object System.Windows.Forms.Label
+$script:LblHexMmu.Location = New-Object System.Drawing.Point(10, 8)
+$script:LblHexMmu.Size = New-Object System.Drawing.Size(715, 24)
+$script:LblHexMmu.Font = $script:FontMonoS
+$script:LblHexMmu.BackColor = $script:DbgPanel
+$script:LblHexMmu.ForeColor = [System.Drawing.Color]::FromArgb(145, 225, 255)
+$script:LblHexMmu.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LblHexMmu.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+$script:LblHexMmu.Padding = New-Object System.Windows.Forms.Padding(6, 0, 0, 0)
+
+# Controls de selecció d'espai, banc i navegació
+$lblSpace = New-Object System.Windows.Forms.Label
+$lblSpace.Text = "Espai:"
+$lblSpace.Location = New-Object System.Drawing.Point(10, 44)
+$lblSpace.Size = New-Object System.Drawing.Size(42, 20)
+$lblSpace.Font = $script:FontUi
+$lblSpace.ForeColor = $script:DbgMuted
+
+$script:CmbHexSpace = New-Object System.Windows.Forms.ComboBox
+$script:CmbHexSpace.Location = New-Object System.Drawing.Point(54, 41)
+$script:CmbHexSpace.Size = New-Object System.Drawing.Size(172, 24)
+$script:CmbHexSpace.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$script:CmbHexSpace.BackColor = $script:DbgPanel
+$script:CmbHexSpace.ForeColor = $script:DbgText
+$script:CmbHexSpace.Font = $script:FontUi
+[void]$script:CmbHexSpace.Items.AddRange(@(
+    "Z80 Lògic (64 KB)",
+    "RAM Eslot 3 (64 KB)",
+    "VRAM TMS9918A (16 KB)",
+    "Banc Cartutx (8 KB)",
+    "BIOS Eslot 0 (32 KB)"
+))
+$script:CmbHexSpace.SelectedIndex = 0
+
+$lblBank = New-Object System.Windows.Forms.Label
+$lblBank.Text = "Banc:"
+$lblBank.Location = New-Object System.Drawing.Point(234, 44)
+$lblBank.Size = New-Object System.Drawing.Size(38, 20)
+$lblBank.Font = $script:FontUi
+$lblBank.ForeColor = $script:DbgMuted
+
+$script:NumHexBank = New-Object System.Windows.Forms.NumericUpDown
+$script:NumHexBank.Location = New-Object System.Drawing.Point(274, 41)
+$script:NumHexBank.Size = New-Object System.Drawing.Size(52, 24)
+$script:NumHexBank.Minimum = 0
+$script:NumHexBank.Maximum = 7
+$script:NumHexBank.Enabled = $false
+$script:NumHexBank.BackColor = $script:DbgPanel
+$script:NumHexBank.ForeColor = $script:DbgText
+$script:NumHexBank.Font = $script:FontMonoS
+
+$lblGoto = New-Object System.Windows.Forms.Label
+$lblGoto.Text = "Anar a:"
+$lblGoto.Location = New-Object System.Drawing.Point(336, 44)
+$lblGoto.Size = New-Object System.Drawing.Size(46, 20)
+$lblGoto.Font = $script:FontUi
+$lblGoto.ForeColor = $script:DbgMuted
+
+$script:TxtHexGoto = New-Object System.Windows.Forms.TextBox
+$script:TxtHexGoto.Location = New-Object System.Drawing.Point(384, 41)
+$script:TxtHexGoto.Size = New-Object System.Drawing.Size(64, 24)
+$script:TxtHexGoto.Font = $script:FontMono
+$script:TxtHexGoto.BackColor = $script:DbgPanel
+$script:TxtHexGoto.ForeColor = $script:DbgText
+$script:TxtHexGoto.Text = "C000"
+
+$btnHexGoto = New-DevButton "Anar"     454 40 50 26
+$btnHexPrev = New-DevButton "< -256"   510 40 62 26
+$btnHexNext = New-DevButton "+256 >"   576 40 62 26
+$btnHexRef  = New-DevButton "Refresca" 644 40 81 26
+
+# Capçalera de columnes i llista hexadecimal (16 files x 16 bytes = 256 bytes/pàgina)
+$lblHexHeader = New-Object System.Windows.Forms.Label
+$lblHexHeader.Text = "ADDR   00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F   ASCII"
+$lblHexHeader.Location = New-Object System.Drawing.Point(12, 74)
+$lblHexHeader.Size = New-Object System.Drawing.Size(710, 18)
+$lblHexHeader.Font = $script:FontMono
+$lblHexHeader.ForeColor = [System.Drawing.Color]::FromArgb(130, 180, 255)
+
+$script:LstHex = New-Object System.Windows.Forms.ListBox
+$script:LstHex.Location = New-Object System.Drawing.Point(10, 94)
+$script:LstHex.Size = New-Object System.Drawing.Size(715, 316)
+$script:LstHex.Font = $script:FontMono
+$script:LstHex.BackColor = $script:DbgPanel
+$script:LstHex.ForeColor = $script:DbgText
+$script:LstHex.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LstHex.IntegralHeight = $false
+
+# Barra inferior de Poke en calent
+$lblPokeAddr = New-Object System.Windows.Forms.Label
+$lblPokeAddr.Text = "Poke Addr (Hex):"
+$lblPokeAddr.Location = New-Object System.Drawing.Point(10, 424)
+$lblPokeAddr.Size = New-Object System.Drawing.Size(102, 20)
+$lblPokeAddr.Font = $script:FontUi
+$lblPokeAddr.ForeColor = $script:DbgMuted
+
+$script:TxtPokeAddr = New-Object System.Windows.Forms.TextBox
+$script:TxtPokeAddr.Location = New-Object System.Drawing.Point(114, 421)
+$script:TxtPokeAddr.Size = New-Object System.Drawing.Size(66, 24)
+$script:TxtPokeAddr.Font = $script:FontMono
+$script:TxtPokeAddr.BackColor = $script:DbgPanel
+$script:TxtPokeAddr.ForeColor = $script:DbgText
+$script:TxtPokeAddr.Text = "C000"
+
+$lblPokeVal = New-Object System.Windows.Forms.Label
+$lblPokeVal.Text = "Bytes Hex (p.ex. 41 o 00 FF 2A):"
+$lblPokeVal.Location = New-Object System.Drawing.Point(190, 424)
+$lblPokeVal.Size = New-Object System.Drawing.Size(186, 20)
+$lblPokeVal.Font = $script:FontUi
+$lblPokeVal.ForeColor = $script:DbgMuted
+
+$script:TxtPokeVal = New-Object System.Windows.Forms.TextBox
+$script:TxtPokeVal.Location = New-Object System.Drawing.Point(378, 421)
+$script:TxtPokeVal.Size = New-Object System.Drawing.Size(182, 24)
+$script:TxtPokeVal.Font = $script:FontMono
+$script:TxtPokeVal.BackColor = $script:DbgPanel
+$script:TxtPokeVal.ForeColor = [System.Drawing.Color]::FromArgb(255, 215, 110)
+$script:TxtPokeVal.Text = "00"
+
+$btnHexPoke = New-DevButton "Aplicar Poke" 568 420 157 26
+
+$script:LblPokeStatus = New-Object System.Windows.Forms.Label
+$script:LblPokeStatus.Location = New-Object System.Drawing.Point(10, 454)
+$script:LblPokeStatus.Size = New-Object System.Drawing.Size(715, 22)
+$script:LblPokeStatus.Font = $script:FontUi
+$script:LblPokeStatus.ForeColor = $script:DbgMuted
+$script:LblPokeStatus.Text = "Consell: fes clic a qualsevol fila per omplir l'adreça de Poke. Suporta seqüències de bytes separats per espais."
+
+$script:HexForm.Controls.AddRange(@(
+    $script:LblHexMmu, $lblSpace, $script:CmbHexSpace, $lblBank, $script:NumHexBank,
+    $lblGoto, $script:TxtHexGoto, $btnHexGoto, $btnHexPrev, $btnHexNext, $btnHexRef,
+    $lblHexHeader, $script:LstHex, $lblPokeAddr, $script:TxtPokeAddr, $lblPokeVal,
+    $script:TxtPokeVal, $btnHexPoke, $script:LblPokeStatus
+))
+
+# ============================================================================
+# 9. FINESTRA NO MODAL: INSPECTOR VISUAL VDP TMS9918A (FASE 2)
+# ============================================================================
+$script:VdpForm = New-Object System.Windows.Forms.Form
+$script:VdpForm.Text = "Inspector Visual VDP TMS9918A — MSX1 PowerShell (F7)"
+$script:VdpForm.ClientSize = New-Object System.Drawing.Size(580, 610)
+$script:VdpForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow
+$script:VdpForm.BackColor = $script:DbgBg
+$script:VdpForm.ForeColor = $script:DbgText
+$script:VdpForm.KeyPreview = $true
+
+# Panell d'estat dels registres R0-R7 i adreces base
+$script:LblVdpInfo = New-Object System.Windows.Forms.Label
+$script:LblVdpInfo.Location = New-Object System.Drawing.Point(10, 10)
+$script:LblVdpInfo.Size = New-Object System.Drawing.Size(560, 82)
+$script:LblVdpInfo.Font = $script:FontMonoS
+$script:LblVdpInfo.BackColor = $script:DbgPanel
+$script:LblVdpInfo.ForeColor = [System.Drawing.Color]::FromArgb(145, 225, 255)
+$script:LblVdpInfo.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$script:LblVdpInfo.Padding = New-Object System.Windows.Forms.Padding(8, 5, 6, 5)
+
+$script:TabVdp = New-Object System.Windows.Forms.TabControl
+$script:TabVdp.Location = New-Object System.Drawing.Point(10, 100)
+$script:TabVdp.Size = New-Object System.Drawing.Size(560, 500)
+$script:TabVdp.Font = $script:FontUi
+
+# Pestanya 1: Pattern Table (Tiles)
+$tabPatt = New-Object System.Windows.Forms.TabPage("Pattern Table (Tiles)")
+$tabPatt.BackColor = $script:DbgBg
+$tabPatt.ForeColor = $script:DbgText
+
+$script:ChkVdpColors = New-Object System.Windows.Forms.CheckBox
+$script:ChkVdpColors.Text = "Mostrar colors reals del VDP (desmarca per veure en blanc/negre)"
+$script:ChkVdpColors.Checked = $true
+$script:ChkVdpColors.Location = New-Object System.Drawing.Point(18, 8)
+$script:ChkVdpColors.Size = New-Object System.Drawing.Size(440, 22)
+$script:ChkVdpColors.ForeColor = $script:DbgText
+
+$btnVdpRef1 = New-DevButton "Refresca" 466 6 70 24
+
+$script:PicPattern = New-Object System.Windows.Forms.PictureBox
+$script:PicPattern.Location = New-Object System.Drawing.Point(18, 36)
+$script:PicPattern.Size = New-Object System.Drawing.Size(512, 384)
+$script:PicPattern.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+
+$script:LblPattHover = New-Object System.Windows.Forms.Label
+$script:LblPattHover.Location = New-Object System.Drawing.Point(18, 428)
+$script:LblPattHover.Size = New-Object System.Drawing.Size(512, 22)
+$script:LblPattHover.Font = $script:FontMonoS
+$script:LblPattHover.ForeColor = [System.Drawing.Color]::Gold
+$script:LblPattHover.Text = "Passa el ratolí sobre un tile per inspeccionar-ne el codi i l'adreça VRAM."
+
+$tabPatt.Controls.AddRange(@($script:ChkVdpColors, $btnVdpRef1, $script:PicPattern, $script:LblPattHover))
+
+# Pestanya 2: Name Table (Mapa de fons)
+$tabName = New-Object System.Windows.Forms.TabPage("Name Table (Fons)")
+$tabName.BackColor = $script:DbgBg
+$tabName.ForeColor = $script:DbgText
+
+$lblNameDesc = New-Object System.Windows.Forms.Label
+$lblNameDesc.Text = "Mapa de fons net (sense sprites, visible fins i tot amb pantalla apagada R1 bit 6)"
+$lblNameDesc.Location = New-Object System.Drawing.Point(18, 10)
+$lblNameDesc.Size = New-Object System.Drawing.Size(445, 20)
+$lblNameDesc.ForeColor = $script:DbgMuted
+
+$btnVdpRef2 = New-DevButton "Refresca" 466 6 70 24
+
+$script:PicNameTable = New-Object System.Windows.Forms.PictureBox
+$script:PicNameTable.Location = New-Object System.Drawing.Point(18, 36)
+$script:PicNameTable.Size = New-Object System.Drawing.Size(512, 384)
+$script:PicNameTable.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+
+$script:LblNameHover = New-Object System.Windows.Forms.Label
+$script:LblNameHover.Location = New-Object System.Drawing.Point(18, 428)
+$script:LblNameHover.Size = New-Object System.Drawing.Size(512, 22)
+$script:LblNameHover.Font = $script:FontMonoS
+$script:LblNameHover.ForeColor = [System.Drawing.Color]::Gold
+$script:LblNameHover.Text = "Passa el ratolí sobre el mapa per veure fila, columna, codi de tile i adreça VRAM."
+
+$tabName.Controls.AddRange(@($lblNameDesc, $btnVdpRef2, $script:PicNameTable, $script:LblNameHover))
+
+# Pestanya 3: Sprites (32 SAT + Atles visual)
+$tabSpr = New-Object System.Windows.Forms.TabPage("Sprites (32 SAT)")
+$tabSpr.BackColor = $script:DbgBg
+$tabSpr.ForeColor = $script:DbgText
+
+$script:PicSprites = New-Object System.Windows.Forms.PictureBox
+$script:PicSprites.Location = New-Object System.Drawing.Point(10, 8)
+$script:PicSprites.Size = New-Object System.Drawing.Size(384, 192)
+$script:PicSprites.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+
+$lblSprLegend = New-Object System.Windows.Forms.Label
+$lblSprLegend.Location = New-Object System.Drawing.Point(404, 10)
+$lblSprLegend.Size = New-Object System.Drawing.Size(138, 150)
+$lblSprLegend.Font = $script:FontUi
+$lblSprLegend.ForeColor = $script:DbgMuted
+$lblSprLegend.Text = "Atles 8x4 (Sprites 0..31)`r`n`r`nVora vermella:`r`nOcult per límit >4 sprites/scanline.`r`n`r`nGris:`r`nDesprés de Y=D0h."
+
+$btnVdpRef3 = New-DevButton "Refresca" 404 174 132 26
+
+$script:LvSprites = New-Object System.Windows.Forms.ListView
+$script:LvSprites.Location = New-Object System.Drawing.Point(10, 210)
+$script:LvSprites.Size = New-Object System.Drawing.Size(532, 248)
+$script:LvSprites.View = [System.Windows.Forms.View]::Details
+$script:LvSprites.FullRowSelect = $true
+$script:LvSprites.BackColor = $script:DbgPanel
+$script:LvSprites.ForeColor = $script:DbgText
+$script:LvSprites.Font = $script:FontMonoS
+[void]$script:LvSprites.Columns.Add("#", 34)
+[void]$script:LvSprites.Columns.Add("Y raw", 52)
+[void]$script:LvSprites.Columns.Add("Top Y", 52)
+[void]$script:LvSprites.Columns.Add("X", 48)
+[void]$script:LvSprites.Columns.Add("Pat", 46)
+[void]$script:LvSprites.Columns.Add("Col", 42)
+[void]$script:LvSprites.Columns.Add("EC", 34)
+[void]$script:LvSprites.Columns.Add("Estat", 198)
+
+# Preomple 32 files reutilitzables per evitar parpelleig en refrescar
+for ($i = 0; $i -lt 32; $i++) {
+    $it = New-Object System.Windows.Forms.ListViewItem(("{0:D2}" -f $i))
+    for ($c = 0; $c -lt 7; $c++) { [void]$it.SubItems.Add("-") }
+    [void]$script:LvSprites.Items.Add($it)
+}
+
+$tabSpr.Controls.AddRange(@($script:PicSprites, $lblSprLegend, $btnVdpRef3, $script:LvSprites))
+
+[void]$script:TabVdp.TabPages.AddRange(@($tabPatt, $tabName, $tabSpr))
+$script:VdpForm.Controls.AddRange(@($script:LblVdpInfo, $script:TabVdp))
+
+# Bitmaps dedicats per a l'Inspector VDP
+$script:BmpPattern = New-Object System.Drawing.Bitmap(256, 192, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
+$script:BmpName    = New-Object System.Drawing.Bitmap(256, 192, [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
+$script:BmpSprites = New-Object System.Drawing.Bitmap(128, 64,  [System.Drawing.Imaging.PixelFormat]::Format32bppRgb)
+
+$script:PicPattern.Add_Paint({
+    param($s, $e)
+    $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+    $e.Graphics.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+    $e.Graphics.DrawImage($script:BmpPattern, $script:PicPattern.ClientRectangle)
+})
+$script:PicNameTable.Add_Paint({
+    param($s, $e)
+    $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+    $e.Graphics.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+    $e.Graphics.DrawImage($script:BmpName, $script:PicNameTable.ClientRectangle)
+})
+$script:PicSprites.Add_Paint({
+    param($s, $e)
+    $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
+    $e.Graphics.PixelOffsetMode   = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
+    $e.Graphics.DrawImage($script:BmpSprites, $script:PicSprites.ClientRectangle)
+})
+
+# ============================================================================
+# 10. FUNCIONS D'ACTUALITZACIÓ DE LES FINESTRES DE DESENVOLUPADOR (FASE 1 + 2)
 # ============================================================================
 function Refresh-BreakpointList {
     $script:LstBp.BeginUpdate()
@@ -2451,7 +3123,6 @@ function Update-DebuggerView([string]$StatusOverride = "") {
         ("Total: {0:N0} cyc" -f $e.TotalCycles)
     ) -join "`r`n"
 
-    # Desensamblat de 19 instruccions a partir de PC
     $script:LstDisasm.BeginUpdate()
     $script:LstDisasm.Items.Clear()
     $cur = $e.PC
@@ -2459,35 +3130,168 @@ function Update-DebuggerView([string]$StatusOverride = "") {
         $d = Disassemble-Z80At $cur
         $pcMark = if ($i -eq 0) { ">>" } else { "  " }
         $bpMark = if ($e.Breakpoints[$cur]) { "*" } else { " " }
-        $line = "{0}{1} {2:X4}  {3} {4}" -f $pcMark, $bpMark, $d.Addr, $d.Bytes, $d.Text
-        [void]$script:LstDisasm.Items.Add($line)
+        [void]$script:LstDisasm.Items.Add(("{0}{1} {2:X4}  {3} {4}" -f $pcMark, $bpMark, $d.Addr, $d.Bytes, $d.Text))
         $cur = ($cur + $d.Length) -band 0xFFFF
     }
     $script:LstDisasm.EndUpdate()
 
-    # Pila (8 words a partir de SP)
     $script:LstStack.BeginUpdate()
     $script:LstStack.Items.Clear()
     for ($i = 0; $i -lt 8; $i++) {
         $sa = ($e.SP + ($i * 2)) -band 0xFFFF
-        $lo = $e.PeekMem($sa)
-        $hi = $e.PeekMem(($sa + 1) -band 0xFFFF)
-        $w  = $lo -bor ($hi -shl 8)
+        $w  = $e.PeekMem($sa) -bor ($e.PeekMem(($sa + 1) -band 0xFFFF) -shl 8)
         $mark = if ($i -eq 0) { " <- SP" } else { "" }
         [void]$script:LstStack.Items.Add(("{0:X4}: {1:X4}{2}" -f $sa, $w, $mark))
     }
     $script:LstStack.EndUpdate()
 }
 
+function Update-HexView {
+    if (-not $script:HexForm.Visible) { return }
+    $e = $script:Emu
+
+    # Actualitza límits de bancs i barra MMU
+    $maxBanks = [Math]::Max(1, $e.GetAvailableCartBanks())
+    $script:NumHexBank.Maximum = $maxBanks - 1
+    if ($script:HexBank -ge $maxBanks) { $script:HexBank = 0; $script:NumHexBank.Value = 0 }
+
+    $a8 = $e.PortA8
+    $p0 = $a8 -band 3; $p1 = ($a8 -shr 2) -band 3; $p2 = ($a8 -shr 4) -band 3; $p3 = ($a8 -shr 6) -band 3
+    $mb = $e.MapperBanks
+    $sccTag = if ($e.SccActive) { " | SCC:ON" } else { "" }
+    $script:LblHexMmu.Text = ("Port A8={0:X2}h  [0000:S{1} | 4000:S{2} | 8000:S{3} | C000:S{4}]   Mapper {5} [{6},{7},{8},{9}]{10}" -f `
+        $a8, $p0, $p1, $p2, $p3, $script:MapperNames[$script:ActiveMapper], $mb[0], $mb[1], $mb[2], $mb[3], $sccTag)
+
+    $spaceSize = $e.GetSpaceSize($script:HexSpace)
+    $maxBase = [Math]::Max(0, $spaceSize - 256)
+    $script:HexBaseAddr = [Math]::Min($maxBase, [Math]::Max(0, ($script:HexBaseAddr -band 0xFFF0)))
+
+    $data = $e.ReadMemoryRange($script:HexSpace, $script:HexBank, $script:HexBaseAddr, 256)
+    $selIdx = $script:LstHex.SelectedIndex
+
+    $script:LstHex.BeginUpdate()
+    $script:LstHex.Items.Clear()
+
+    for ($row = 0; $row -lt 16; $row++) {
+        $off = $row * 16
+        if ($off -ge $data.Length) { break }
+        $rowAddr = $script:HexBaseAddr + $off
+        $sbHex   = New-Object System.Text.StringBuilder
+        $sbAscii = New-Object System.Text.StringBuilder
+
+        for ($col = 0; $col -lt 16; $col++) {
+            if ($col -eq 8) { [void]$sbHex.Append(" ") }
+            if (($off + $col) -lt $data.Length) {
+                $b = [int]$data[$off + $col]
+                [void]$sbHex.AppendFormat("{0:X2} ", $b)
+                if ($b -ge 32 -and $b -le 126) { [void]$sbAscii.Append([char]$b) }
+                else { [void]$sbAscii.Append('.') }
+            } else {
+                [void]$sbHex.Append("   ")
+                [void]$sbAscii.Append(" ")
+            }
+        }
+        [void]$script:LstHex.Items.Add(("{0:X4}:  {1}  {2}" -f $rowAddr, $sbHex.ToString(), $sbAscii.ToString()))
+    }
+
+    if ($selIdx -ge 0 -and $selIdx -lt $script:LstHex.Items.Count) { $script:LstHex.SelectedIndex = $selIdx }
+    $script:LstHex.EndUpdate()
+}
+
+function Update-VdpView {
+    if (-not $script:VdpForm.Visible) { return }
+    $e = $script:Emu
+    $r = $e.VdpRegs
+    $mode  = $e.GetVdpMode()
+    $addrs = $e.GetVdpTableAddresses()
+    $st    = $e.VdpStatus
+
+    $scrOn  = if (($r[1] -band 0x40) -ne 0) { "ON" } else { "OFF" }
+    $irqOn  = if (($r[1] -band 0x20) -ne 0) { "ON" } else { "OFF" }
+    $sprSz  = if (($r[1] -band 0x02) -ne 0) { "16x16" } else { "8x8" }
+    $sprMag = if (($r[1] -band 0x01) -ne 0) { "2x" } else { "1x" }
+    $fInt   = if (($st -band 0x80) -ne 0) { "INT" } else { "---" }
+    $f5S    = if (($st -band 0x40) -ne 0) { "5S(#$($st -band 31))" } else { "5S:NO" }
+    $fCol   = if (($st -band 0x20) -ne 0) { "COL:SI" } else { "COL:NO" }
+
+    $script:LblVdpInfo.Text = @(
+        ("Mode: SCREEN {0} | Vídeo:{1} | IRQ:{2} | Sprites:{3} (MAG {4})" -f $mode, $scrOn, $irqOn, $sprSz, $sprMag)
+        ("Status:{0:X2}h [{1} | {2} | {3}]  BG:{4} FG:{5}" -f $st, $fInt, $f5S, $fCol, ($r[7] -band 15), (($r[7] -shr 4) -band 15))
+        ("R0:{0:X2} R1:{1:X2} R2:{2:X2} R3:{3:X2} R4:{4:X2} R5:{5:X2} R6:{6:X2} R7:{7:X2}" -f $r[0], $r[1], $r[2], $r[3], $r[4], $r[5], $r[6], $r[7])
+        ("VRAM -> NAME:{0:X4} COLOR:{1:X4} PATT:{2:X4} SAT:{3:X4} SPT:{4:X4}" -f $addrs[0], $addrs[1], $addrs[2], $addrs[3], $addrs[4])
+    ) -join "`r`n"
+
+    # Renderitza només la pestanya visible per minimitzar ús de CPU
+    $tabIdx = $script:TabVdp.SelectedIndex
+    if ($tabIdx -eq 0) {
+        $e.RenderPatternTable($script:VdpUseColors)
+        Blit-IntBuffer $script:BmpPattern $e.PatternBuffer 256 192
+        $script:PicPattern.Invalidate()
+    }
+    elseif ($tabIdx -eq 1) {
+        $e.RenderNameTableView()
+        Blit-IntBuffer $script:BmpName $e.NameTableBuffer 256 192
+        $script:PicNameTable.Invalidate()
+    }
+    else {
+        $e.RenderSpritesPreview()
+        Blit-IntBuffer $script:BmpSprites $e.SpriteAtlasBuffer 128 64
+        $script:PicSprites.Invalidate()
+
+        $script:LvSprites.BeginUpdate()
+        for ($i = 0; $i -lt 32; $i++) {
+            $info = $e.GetSpriteInfo($i) # [rawY, topY, sx, pat, col, ec, status]
+            $item = $script:LvSprites.Items[$i]
+            $item.SubItems[1].Text = "{0:X2}h" -f $info[0]
+            $item.SubItems[2].Text = "{0}" -f $info[1]
+            $item.SubItems[3].Text = "{0}" -f $info[2]
+            $item.SubItems[4].Text = "{0:X2}h" -f $info[3]
+            $item.SubItems[5].Text = "{0}" -f $info[4]
+            $item.SubItems[6].Text = if ($info[5] -ne 0) { "-32" } else { "-" }
+
+            switch ($info[6]) {
+                0 { $item.SubItems[7].Text = "Visible";            $item.ForeColor = $script:DbgText }
+                1 { $item.SubItems[7].Text = "Ocult (Y=D0h)";      $item.ForeColor = [System.Drawing.Color]::Gray }
+                2 { $item.SubItems[7].Text = "OVERFLOW (>4/línia)"; $item.ForeColor = [System.Drawing.Color]::Tomato }
+                3 { $item.SubItems[7].Text = "Transparent (Col 0)"; $item.ForeColor = [System.Drawing.Color]::DarkKhaki }
+            }
+        }
+        $script:LvSprites.EndUpdate()
+    }
+}
+
+function Update-AllDevWindows([string]$StatusOverride = "") {
+    Update-DebuggerView $StatusOverride
+    Update-HexView
+    Update-VdpView
+}
+
+# ============================================================================
+# 11. ACCIONS DEL DEPURADOR, VISOR HEXADECIMAL I INSPECTOR VDP
+# ============================================================================
 function Open-DebuggerWindow {
     if (-not $script:DebugForm.Visible) {
-        $script:DebugForm.Location = New-Object System.Drawing.Point(($form.Right + 8), $form.Top)
+        $script:DebugForm.Location = New-Object System.Drawing.Point(($script:Form.Right + 8), $script:Form.Top)
         $script:DebugForm.Show()
-    } else {
-        $script:DebugForm.BringToFront()
-    }
+    } else { $script:DebugForm.BringToFront() }
     Refresh-BreakpointList
     Update-DebuggerView
+}
+
+function Open-HexWindow {
+    if (-not $script:HexForm.Visible) {
+        $script:HexForm.Location = New-Object System.Drawing.Point(($script:Form.Left), ($script:Form.Bottom + 8))
+        $script:HexForm.Show()
+    } else { $script:HexForm.BringToFront() }
+    Update-HexView
+}
+
+function Open-VdpWindow {
+    if (-not $script:VdpForm.Visible) {
+        $script:VdpForm.Location = New-Object System.Drawing.Point(($script:Form.Right + 24), ($script:Form.Top + 24))
+        $script:VdpForm.Show()
+    } else { $script:VdpForm.BringToFront() }
+    Update-VdpView
 }
 
 function Invoke-DebugPause([string]$Reason = "PAUSAT") {
@@ -2496,7 +3300,7 @@ function Invoke-DebugPause([string]$Reason = "PAUSAT") {
     $script:LastCycleDelta = $script:Emu.TotalCycles - $script:LastPauseCycles
     $script:LastPauseCycles = $script:Emu.TotalCycles
     Blit-Screen
-    Update-DebuggerView $Reason
+    Update-AllDevWindows $Reason
 }
 
 function Invoke-DebugContinue {
@@ -2504,27 +3308,21 @@ function Invoke-DebugContinue {
     if ($script:Emu.Breakpoints[$script:Emu.PC]) { $script:Emu.SkipFirstBreak = $true }
     $script:LastPauseCycles = $script:Emu.TotalCycles
     $script:Paused = $false
-    Update-DebuggerView "EXECUCIÓ"
+    Update-AllDevWindows "EXECUCIÓ"
 }
 
 function Invoke-DebugStepInto {
-    if (-not $script:Paused) {
-        Invoke-DebugPause "PAUSAT"
-        return
-    }
+    if (-not $script:Paused) { Invoke-DebugPause "PAUSAT"; return }
     $script:Audio.ResetQueue()
     $delta = $script:Emu.StepInstruction()
     $script:LastCycleDelta = $delta
     $script:LastPauseCycles = $script:Emu.TotalCycles
     Blit-Screen
-    Update-DebuggerView "PAUSAT (Step Into)"
+    Update-AllDevWindows "PAUSAT (Step Into)"
 }
 
 function Invoke-DebugStepOver {
-    if (-not $script:Paused) {
-        Invoke-DebugPause "PAUSAT"
-        return
-    }
+    if (-not $script:Paused) { Invoke-DebugPause "PAUSAT"; return }
     $target = $script:Emu.GetStepOverTarget($script:Emu.PC)
     if ($target -lt 0) {
         Invoke-DebugStepInto
@@ -2546,8 +3344,8 @@ function Invoke-DebugStepFrame {
     $script:LastCycleDelta = $script:Emu.TotalCycles - $before
     $script:LastPauseCycles = $script:Emu.TotalCycles
     Blit-Screen
-    if ($hit) { Update-DebuggerView ("BREAKPOINT 0x{0:X4}" -f $script:Emu.LastBreakAddr) }
-    else { Update-DebuggerView "PAUSAT (Step Frame)" }
+    if ($hit) { Update-AllDevWindows ("BREAKPOINT 0x{0:X4}" -f $script:Emu.LastBreakAddr) }
+    else { Update-AllDevWindows "PAUSAT (Step Frame)" }
 }
 
 function Toggle-BreakpointAt([int]$Addr, [int]$Bank = -1) {
@@ -2558,12 +3356,14 @@ function Toggle-BreakpointAt([int]$Addr, [int]$Bank = -1) {
     Update-DebuggerView
 }
 
-function Handle-DebugShortcut([System.Windows.Forms.Keys]$Key, [bool]$FromDebuggerForm) {
+function Handle-DebugShortcut([System.Windows.Forms.Keys]$Key, [bool]$FromDevForm) {
     switch ($Key) {
+        ([System.Windows.Forms.Keys]::F6)  { Open-HexWindow; return $true }
+        ([System.Windows.Forms.Keys]::F7)  { Open-VdpWindow; return $true }
         ([System.Windows.Forms.Keys]::F8)  { Open-DebuggerWindow; return $true }
         ([System.Windows.Forms.Keys]::F9)  {
             $addr = $script:Emu.PC
-            if ($FromDebuggerForm -and $script:LstDisasm.SelectedItem -and ($script:LstDisasm.SelectedItem -match '([0-9A-F]{4})')) {
+            if ($FromDevForm -and $script:DebugForm.Visible -and $script:LstDisasm.SelectedItem -and ($script:LstDisasm.SelectedItem -match '([0-9A-F]{4})')) {
                 $addr = [Convert]::ToInt32($Matches[1], 16)
             }
             Toggle-BreakpointAt $addr -1
@@ -2573,7 +3373,7 @@ function Handle-DebugShortcut([System.Windows.Forms.Keys]$Key, [bool]$FromDebugg
         ([System.Windows.Forms.Keys]::F11) { Invoke-DebugStepInto; return $true }
         ([System.Windows.Forms.Keys]::F12) { Invoke-DebugStepFrame; return $true }
         ([System.Windows.Forms.Keys]::F5)  {
-            if ($FromDebuggerForm -or $script:Paused -or $script:DebugForm.Visible) {
+            if ($FromDevForm -or $script:Paused -or $script:DebugForm.Visible) {
                 if ($script:Paused) { Invoke-DebugContinue } else { Invoke-DebugPause "PAUSAT" }
                 return $true
             }
@@ -2583,101 +3383,210 @@ function Handle-DebugShortcut([System.Windows.Forms.Keys]$Key, [bool]$FromDebugg
     }
 }
 
-# Events de la finestra del depurador
+# --- Events del Depurador Z80 ---
 $btnDbgRun.Add_Click({ Invoke-DebugContinue })
 $btnDbgPause.Add_Click({ Invoke-DebugPause "PAUSAT" })
 $btnDbgInto.Add_Click({ Invoke-DebugStepInto })
 $btnDbgOver.Add_Click({ Invoke-DebugStepOver })
 $btnDbgFrame.Add_Click({ Invoke-DebugStepFrame })
 $btnDbgReset.Add_Click({
-    $script:Audio.ResetQueue()
-    $script:Emu.Reset()
+    $script:Audio.ResetQueue(); $script:Emu.Reset()
     $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L
-    Blit-Screen
-    Update-DebuggerView
+    Blit-Screen; Update-AllDevWindows
 })
-
 $script:LstDisasm.Add_DoubleClick({
     if ($script:LstDisasm.SelectedItem -and ($script:LstDisasm.SelectedItem -match '([0-9A-F]{4})')) {
-        $addr = [Convert]::ToInt32($Matches[1], 16)
-        Toggle-BreakpointAt $addr -1
+        Toggle-BreakpointAt ([Convert]::ToInt32($Matches[1], 16)) -1
     }
 })
-
 $btnBpAdd.Add_Click({
-    $raw = $txtBpAddr.Text.Trim() -replace '^(?i)(0x|\$)', '' -replace '(?i)h$', ''
     $addr = 0
-    if ([int]::TryParse($raw, [System.Globalization.NumberStyles]::HexNumber, $null, [ref]$addr)) {
+    if (Parse-HexInt $script:TxtBpAddr.Text ([ref]$addr)) {
         $bank = -1
-        [void][int]::TryParse($txtBpBank.Text.Trim(), [ref]$bank)
+        [void][int]::TryParse($script:TxtBpBank.Text.Trim(), [ref]$bank)
         $script:Emu.SetBreakpoint(($addr -band 0xFFFF), $bank)
-        Refresh-BreakpointList
-        Update-DebuggerView
+        Refresh-BreakpointList; Update-DebuggerView
     }
 })
-
 $btnBpDel.Add_Click({
     if ($script:LstBp.SelectedItem -and ($script:LstBp.SelectedItem -match '0x([0-9A-F]{4})')) {
-        $addr = [Convert]::ToInt32($Matches[1], 16)
-        $script:Emu.ClearBreakpoint($addr)
-        Refresh-BreakpointList
-        Update-DebuggerView
+        $script:Emu.ClearBreakpoint([Convert]::ToInt32($Matches[1], 16))
+        Refresh-BreakpointList; Update-DebuggerView
     }
 })
+$btnBpClear.Add_Click({ $script:Emu.ClearAllBreakpoints(); Refresh-BreakpointList; Update-DebuggerView })
 
-$btnBpClear.Add_Click({
-    $script:Emu.ClearAllBreakpoints()
-    Refresh-BreakpointList
-    Update-DebuggerView
+# --- Events del Visor Hexadecimal ---
+$script:CmbHexSpace.Add_SelectedIndexChanged({
+    $script:HexSpace = $script:CmbHexSpace.SelectedIndex
+    $script:NumHexBank.Enabled = ($script:HexSpace -eq 3)
+    $script:HexBaseAddr = switch ($script:HexSpace) {
+        0 { 0xC000 }
+        1 { 0xC000 }
+        default { 0x0000 }
+    }
+    $script:TxtHexGoto.Text = "{0:X4}" -f $script:HexBaseAddr
+    $script:TxtPokeAddr.Text = "{0:X4}" -f $script:HexBaseAddr
+    Update-HexView
+})
+$script:NumHexBank.Add_ValueChanged({
+    $script:HexBank = [int]$script:NumHexBank.Value
+    Update-HexView
+})
+$btnHexGoto.Add_Click({
+    $addr = 0
+    if (Parse-HexInt $script:TxtHexGoto.Text ([ref]$addr)) {
+        $script:HexBaseAddr = $addr -band 0xFFF0
+        $script:TxtPokeAddr.Text = "{0:X4}" -f $addr
+        Update-HexView
+    }
+})
+$btnHexPrev.Add_Click({
+    $script:HexBaseAddr = [Math]::Max(0, $script:HexBaseAddr - 256)
+    $script:TxtHexGoto.Text = "{0:X4}" -f $script:HexBaseAddr
+    Update-HexView
+})
+$btnHexNext.Add_Click({
+    $maxBase = [Math]::Max(0, $script:Emu.GetSpaceSize($script:HexSpace) - 256)
+    $script:HexBaseAddr = [Math]::Min($maxBase, $script:HexBaseAddr + 256)
+    $script:TxtHexGoto.Text = "{0:X4}" -f $script:HexBaseAddr
+    Update-HexView
+})
+$btnHexRef.Add_Click({ Update-HexView })
+$script:LstHex.Add_SelectedIndexChanged({
+    if ($script:LstHex.SelectedItem -and ($script:LstHex.SelectedItem -match '^([0-9A-F]{4}):')) {
+        $script:TxtPokeAddr.Text = $Matches[1]
+    }
+})
+$btnHexPoke.Add_Click({
+    $addr = 0
+    if (-not (Parse-HexInt $script:TxtPokeAddr.Text ([ref]$addr))) {
+        $script:LblPokeStatus.ForeColor = [System.Drawing.Color]::Tomato
+        $script:LblPokeStatus.Text = "Error: adreça hexadecimal invàlida."
+        return
+    }
+    $tokens = ($script:TxtPokeVal.Text.Trim() -split '[\s,;]+') | Where-Object { $_ -ne "" }
+    if ($tokens.Count -eq 0) { return }
+
+    $written = 0; $failed = 0
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $bv = 0
+        if (-not (Parse-HexInt $tokens[$i] ([ref]$bv)) -or $bv -lt 0 -or $bv -gt 255) {
+            $script:LblPokeStatus.ForeColor = [System.Drawing.Color]::Tomato
+            $script:LblPokeStatus.Text = "Error: byte '$($tokens[$i])' fora de rang (00..FF)."
+            return
+        }
+        if ($script:Emu.PokeMemory($script:HexSpace, $script:HexBank, ($addr + $i), [byte]$bv)) { $written++ }
+        else { $failed++ }
+    }
+
+    if ($written -gt 0 -and $failed -eq 0) {
+        $script:LblPokeStatus.ForeColor = [System.Drawing.Color]::LightGreen
+        $script:LblPokeStatus.Text = ("Poke OK: {0} byte(s) escrits a partir de 0x{1:X4}." -f $written, $addr)
+    } else {
+        $script:LblPokeStatus.ForeColor = [System.Drawing.Color]::Gold
+        $script:LblPokeStatus.Text = ("Poke parcial/denegat ({0} OK, {1} protegits - ROM/BIOS no escrivible a Z80)." -f $written, $failed)
+    }
+    Update-AllDevWindows
 })
 
-$script:DebugForm.Add_KeyDown({
+# --- Events de l'Inspector Visual VDP ---
+$script:ChkVdpColors.Add_CheckedChanged({
+    $script:VdpUseColors = $script:ChkVdpColors.Checked
+    Update-VdpView
+})
+$script:TabVdp.Add_SelectedIndexChanged({ Update-VdpView })
+$btnVdpRef1.Add_Click({ Update-VdpView })
+$btnVdpRef2.Add_Click({ Update-VdpView })
+$btnVdpRef3.Add_Click({ Update-VdpView })
+
+$script:PicPattern.Add_MouseMove({
     param($s, $e)
-    if (Handle-DebugShortcut $e.KeyCode $true) {
-        $e.Handled = $true
-        $e.SuppressKeyPress = $true
+    $mx = [Math]::Max(0, [Math]::Min(255, [int]($e.X / 2)))
+    $my = [Math]::Max(0, [Math]::Min(191, [int]($e.Y / 2)))
+    $col  = $mx -shr 3
+    $row  = $my -shr 3
+    $bank = $row -shr 3
+    $tile = (($row -band 7) * 32) + $col
+    $mode = $script:Emu.GetVdpMode()
+    $addrs = $script:Emu.GetVdpTableAddresses()
+    if ($mode -ne 2 -and $bank -gt 0) {
+        $script:LblPattHover.Text = "SCREEN $mode només utilitza el Banc 0 (tiles 0x00..0xFF)."
+    } else {
+        $pAddr = if ($mode -eq 2) { ($addrs[2] + ((($bank -shl 8) -bor $tile) * 8)) -band 0x3FFF } else { ($addrs[2] + ($tile * 8)) -band 0x3FFF }
+        $script:LblPattHover.Text = ("Banc:{0} | Tile:0x{1:X2} ({1}) | VRAM Patt:0x{2:X4}" -f $bank, $tile, $pAddr)
     }
 })
 
-$script:DebugForm.Add_FormClosing({
+$script:PicNameTable.Add_MouseMove({
     param($s, $e)
-    if ($e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
-        $e.Cancel = $true
-        $script:DebugForm.Hide()
+    $mx = [Math]::Max(0, [Math]::Min(255, [int]($e.X / 2)))
+    $my = [Math]::Max(0, [Math]::Min(191, [int]($e.Y / 2)))
+    $mode  = $script:Emu.GetVdpMode()
+    $addrs = $script:Emu.GetVdpTableAddresses()
+    $row   = $my -shr 3
+    if ($mode -eq 0) {
+        if ($mx -lt 8 -or $mx -ge 248) { $script:LblNameHover.Text = "Marge lateral (SCREEN 0: 40x24)"; return }
+        $col  = [int](($mx - 8) / 6)
+        $addr = ($addrs[0] + ($row * 40) + $col) -band 0x3FFF
+    } else {
+        $col  = $mx -shr 3
+        $addr = ($addrs[0] + ($row * 32) + $col) -band 0x3FFF
     }
+    $ch = [int]$script:Emu.VRAM[$addr]
+    $asc = if ($ch -ge 32 -and $ch -le 126) { [char]$ch } else { '.' }
+    $script:LblNameHover.Text = ("Col:{0:D2} Fila:{1:D2} | Tile:0x{2:X2} ({2}) '{3}' | VRAM Name:0x{4:X4}" -f $col, $row, $ch, $asc, $addr)
 })
+
+# Gestió uniforme de tecles i tancament no destructiu per a les 3 finestres dev
+foreach ($df in @($script:DebugForm, $script:HexForm, $script:VdpForm)) {
+    $df.Add_KeyDown({
+        param($s, $e)
+        if (Handle-DebugShortcut $e.KeyCode $true) {
+            $e.Handled = $true
+            $e.SuppressKeyPress = $true
+        }
+    })
+    $df.Add_FormClosing({
+        param($s, $e)
+        if ($e.CloseReason -eq [System.Windows.Forms.CloseReason]::UserClosing) {
+            $e.Cancel = $true
+            $s.Hide()
+        }
+    })
+}
 
 # ============================================================================
-# 8. EVENTS DELS MENÚS PRINCIPALS, DRAG & DROP I TECLAT
+# 12. EVENTS DELS MENÚS PRINCIPALS, DRAG & DROP I TECLAT
 # ============================================================================
 function Set-MapperSelection([int]$Mode, [System.Windows.Forms.ToolStripMenuItem]$SelectedItem) {
-    foreach ($it in $mapperMenuItems) { $it.Checked = ($it -eq $SelectedItem) }
+    foreach ($it in $script:MapperMenuItems) { $it.Checked = ($it -eq $SelectedItem) }
     $script:ForcedMapper = $Mode
-    if ($null -ne $script:RomBytes) { Apply-LoadedCartridge; Update-DebuggerView }
+    if ($null -ne $script:RomBytes) { Apply-LoadedCartridge; Update-AllDevWindows }
 }
 
 $miBios.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Filter = "MSX1 BIOS (*.rom)|*.rom|Tots els fitxers (*.*)|*.*"
     $ofd.InitialDirectory = $scriptDir
-    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [void](Load-BiosFromFile $ofd.FileName); Update-DebuggerView }
+    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [void](Load-BiosFromFile $ofd.FileName); Update-AllDevWindows }
 })
 $miCart.Add_Click({
     $ofd = New-Object System.Windows.Forms.OpenFileDialog
     $ofd.Filter = "Cartutx MSX1 (*.rom)|*.rom|Tots els fitxers (*.*)|*.*"
     $ofd.InitialDirectory = $scriptDir
-    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Load-CartridgeFromFile $ofd.FileName; Update-DebuggerView }
+    if ($ofd.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Load-CartridgeFromFile $ofd.FileName; Update-AllDevWindows }
 })
 $miEject.Add_Click({
     $script:Audio.ResetQueue(); $script:Emu.ClearCartridge(); $script:Emu.Reset()
     $script:RomBytes = $null; $script:RomLoaded = "Cap"; $script:ActiveMapper = 0
-    Update-DebuggerView
+    Update-AllDevWindows
 })
-$miExit.Add_Click({ $form.Close() })
-$miReset.Add_Click({ $script:Audio.ResetQueue(); $script:Emu.Reset(); $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L; Update-DebuggerView })
+$miExit.Add_Click({ $script:Form.Close() })
+$miReset.Add_Click({ $script:Audio.ResetQueue(); $script:Emu.Reset(); $script:LastPauseCycles = 0L; $script:LastCycleDelta = 0L; Update-AllDevWindows })
 $miPause.Add_Click({ if ($script:Paused) { Invoke-DebugContinue } else { Invoke-DebugPause "PAUSAT" } })
-$mi2x.Add_Click({ $pictureBox.Size = New-Object System.Drawing.Size(512, 384); $form.ClientSize = New-Object System.Drawing.Size(512, (384 + $menu.Height)) })
-$mi3x.Add_Click({ $pictureBox.Size = New-Object System.Drawing.Size(768, 576); $form.ClientSize = New-Object System.Drawing.Size(768, (576 + $menu.Height)) })
+$mi2x.Add_Click({ $script:PictureBox.Size = New-Object System.Drawing.Size(512, 384); $script:Form.ClientSize = New-Object System.Drawing.Size(512, (384 + $script:Menu.Height)) })
+$mi3x.Add_Click({ $script:PictureBox.Size = New-Object System.Drawing.Size(768, 576); $script:Form.ClientSize = New-Object System.Drawing.Size(768, (576 + $script:Menu.Height)) })
 
 $miMapAuto.Add_Click({ Set-MapperSelection -1 $miMapAuto })
 $miMapPlain.Add_Click({ Set-MapperSelection 0 $miMapPlain })
@@ -2693,6 +3602,8 @@ $miVol75.Add_Click({ $script:Emu.AudioVolume = 0.75 })
 $miVol100.Add_Click({ $script:Emu.AudioVolume = 1.00 })
 
 $miDevOpen.Add_Click({ Open-DebuggerWindow })
+$miDevHex.Add_Click({ Open-HexWindow })
+$miDevVdp.Add_Click({ Open-VdpWindow })
 $miDevCont.Add_Click({ if ($script:Paused) { Invoke-DebugContinue } else { Invoke-DebugPause "PAUSAT" } })
 $miDevInto.Add_Click({ Invoke-DebugStepInto })
 $miDevOver.Add_Click({ Invoke-DebugStepOver })
@@ -2706,21 +3617,21 @@ $miDump.Add_Click({
         $script:Emu.JoyState[0], $script:Emu.JoyState[1], $script:Emu.BreakpointCount) -ForegroundColor Magenta
 })
 
-$form.Add_DragEnter({
+$script:Form.Add_DragEnter({
     param($s, $e)
     if ($e.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) { $e.Effect = [System.Windows.Forms.DragDropEffects]::Copy }
 })
-$form.Add_DragDrop({
+$script:Form.Add_DragDrop({
     param($s, $e)
     $files = $e.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
     if ($files.Length -gt 0) {
         if (Test-Msx1BiosFile $files[0]) { [void](Load-BiosFromFile $files[0]) }
         else { Load-CartridgeFromFile $files[0] }
-        Update-DebuggerView
+        Update-AllDevWindows
     }
 })
 
-$form.Add_KeyDown({
+$script:Form.Add_KeyDown({
     param($s, $e)
     if (Handle-DebugShortcut $e.KeyCode $false) {
         $e.Handled = $true
@@ -2733,7 +3644,7 @@ $form.Add_KeyDown({
     }
     $e.SuppressKeyPress = $true
 })
-$form.Add_KeyUp({
+$script:Form.Add_KeyUp({
     param($s, $e)
     $entry = $script:KeyMap[$e.KeyCode]
     if ($null -ne $entry) {
@@ -2741,21 +3652,21 @@ $form.Add_KeyUp({
     }
 })
 
-$form.Show()
+$script:Form.Show()
 
 # ============================================================================
-# 9. BUCLE PRINCIPAL (60 FPS + XINPUT + GESTIÓ DE BREAKPOINTS)
+# 13. BUCLE PRINCIPAL (60 FPS + XINPUT + REFRESC D'INSPECTORS A 4 HZ)
 # ============================================================================
-$sw        = [System.Diagnostics.Stopwatch]::StartNew()
-$fpsTimer  = [System.Diagnostics.Stopwatch]::StartNew()
-$dbgTimer  = [System.Diagnostics.Stopwatch]::StartNew()
+$sw          = [System.Diagnostics.Stopwatch]::StartNew()
+$fpsTimer    = [System.Diagnostics.Stopwatch]::StartNew()
+$devTimer    = [System.Diagnostics.Stopwatch]::StartNew()
 $framesInSec = 0
 $padCount    = 0
 
 try {
-    while ($form.Visible) {
+    while ($script:Form.Visible) {
         $frameStart = $sw.Elapsed.TotalMilliseconds
-        $padCount = [XInputBridgeV3]::Poll($script:Emu.JoyState)
+        $padCount = [XInputBridgeV4]::Poll($script:Emu.JoyState)
 
         if (-not $script:Paused) {
             $hit = $script:Emu.RunFrame()
@@ -2775,10 +3686,12 @@ try {
 
         [System.Windows.Forms.Application]::DoEvents()
 
-        # Refresc en viu del depurador a 4 Hz mentre l'emulador corre
-        if (-not $script:Paused -and $script:DebugForm.Visible -and $dbgTimer.ElapsedMilliseconds -ge 250) {
-            Update-DebuggerView
-            $dbgTimer.Restart()
+        # Refresc en viu dels inspectors oberts a 4 Hz mentre l'emulador corre
+        if (-not $script:Paused -and $devTimer.ElapsedMilliseconds -ge 250) {
+            if ($script:DebugForm.Visible) { Update-DebuggerView }
+            if ($script:HexForm.Visible)   { Update-HexView }
+            if ($script:VdpForm.Visible)   { Update-VdpView }
+            $devTimer.Restart()
         }
 
         $framesInSec++
@@ -2787,7 +3700,7 @@ try {
             $mapInfo = if ($null -ne $script:RomBytes) { $script:MapperNames[$script:ActiveMapper] } else { "BASIC" }
             $padInfo = if ($padCount -gt 0) { " | PAD:$padCount" } else { "" }
             $dbgInfo = if ($script:Paused) { " | PAUSA" } elseif ($script:Emu.BreakpointCount -gt 0) { " | BP:$($script:Emu.BreakpointCount)" } else { "" }
-            $form.Text = "MSX1 PS | {0} FPS | {1}{2}{3} | {4}" -f $fps, $mapInfo, $padInfo, $dbgInfo, $script:RomLoaded
+            $script:Form.Text = "MSX1 PS | {0} FPS | {1}{2}{3} | {4}" -f $fps, $mapInfo, $padInfo, $dbgInfo, $script:RomLoaded
             $framesInSec = 0
             $fpsTimer.Restart()
         }
@@ -2803,7 +3716,12 @@ try {
         }
     }
 } finally {
-    if ($script:DebugForm -and -not $script:DebugForm.IsDisposed) { $script:DebugForm.Dispose() }
+    foreach ($df in @($script:DebugForm, $script:HexForm, $script:VdpForm)) {
+        if ($df -and -not $df.IsDisposed) { $df.Dispose() }
+    }
     $script:Audio.Dispose()
-    $bitmap.Dispose()
+    $script:Bitmap.Dispose()
+    $script:BmpPattern.Dispose()
+    $script:BmpName.Dispose()
+    $script:BmpSprites.Dispose()
 }
